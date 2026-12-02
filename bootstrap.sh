@@ -295,5 +295,5 @@ if is_dry_run; then
   info "演练结束，系统没有任何改动。"
 else
   info "系统部分部署完成。"
-  info "接下来在用户账户 ${std_user} 里运行用户入口命令（docs/hand-steps.md 第 53 步，或由运维给出），装好 Claude Code 和 brew、npm 的使用环境。"
+  info "接下来在用户账户 ${std_user} 里运行用户入口命令（docs/hand-steps.md 第 13 步，或由运维给出），装好 Claude Code 和 brew、npm 的使用环境。"
 fi

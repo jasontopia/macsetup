@@ -10,25 +10,25 @@ nix-darwin 系统配置、Homebrew（交给 `macuser`，`brew install` 不需要
 
 ## 部署包和它的校验值
 
-版本 `v2` 的部署包只含脚本和系统配置（不含本说明和 `docs/`）：
+版本 `v3` 的部署包只含脚本和系统配置（不含本说明和 `docs/`）：
 
 ```sh
-curl -fsSLO https://github.com/jasontopia/macsetup/releases/download/v2/macsetup.tar.gz
+curl -fsSLO https://github.com/jasontopia/macsetup/releases/download/v3/macsetup.tar.gz
 shasum -a 256 macsetup.tar.gz
 ```
 
 输出的第一列应当是：
 
 ```
-3ceb201746fff1344d0df512c7cff8912de3dff6b528d7f897138933143db63d
+33dfe574c4d874220647d2ed412dd7a47da44405923f55836fd1234e701c0be3
 ```
 
 入口命令在运行任何内容之前做同样的校验，不一致就停下，什么都不运行。部署包里的文件和本仓库
-`v2` 标签下的同名文件相同，可以这样对比：
+`v3` 标签下的同名文件相同，可以这样对比：
 
 ```sh
 mkdir bundle && tar -xzf macsetup.tar.gz -C bundle --strip-components 1
-git clone -q --branch v2 https://github.com/jasontopia/macsetup.git repo
+git clone -q --branch v3 https://github.com/jasontopia/macsetup.git repo
 diff -r -x .git -x docs -x README.md -x .gitignore repo bundle && echo 相同
 ```
 
