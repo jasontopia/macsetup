@@ -10,7 +10,9 @@
 #   ./auto-login.sh disable                    remove the stored password and turn it off
 #
 # enable and disable need administrator rights: run them in the
-# maintenance administrator account. The account that logs in by itself is
+# maintenance administrator account. enable runs only in that account's own
+# desktop session, not from a Terminal reached with su from another
+# account's session and not over SSH. The account that logs in by itself is
 # always the user account the system configuration records, and only
 # while it is a standard account. It is never the account running this, and
 # never an administrator such as the machine owner's account.
@@ -36,6 +38,7 @@ cd "$(dirname "$0")"
 . ./lib/system-guard.sh
 # shellcheck source=lib/always-on.sh
 . ./lib/always-on.sh
+banner
 
 usage="用法：./auto-login.sh status | enable [--lock-after-login] | disable（可加 --dry-run）"
 
@@ -142,6 +145,29 @@ check_preconditions() {
       *) die "「登录后立即锁屏」依赖系统在显示器关闭后立即要求密码，但本机当前不是这样设置的。请先在「系统设置 > 锁定屏幕」里把「屏幕保护程序启动或显示器关闭后需要密码」设为「立即」。" ;;
     esac
   fi
+
+  check_login_session
+}
+
+# sysadminctl stores the password only from the administrator's own
+# desktop session. Run from a Terminal reached with su - from another
+# account's desktop it failed on a real machine with
+# "SACSetAutoLoginPassword error:22", so anything but the account's own
+# desktop session (login_session) is refused before it is tried, the same
+# way in a dry run.
+check_login_session() {
+  local session again
+  again="请登录 ${me} 自己的桌面（在机器旁，或经远程桌面在登录窗口切换到 ${me}），在那里打开「终端」重新运行。系统没有任何改动。"
+  session="$(login_session)"
+  case "$session" in
+    own) ;;
+    other\ *)
+      die "这个终端是从账户 ${session#other } 的桌面用 su 等方式切换到 ${me} 的，不在 ${me} 自己的桌面登录会话里。自动登录要在 ${me} 自己的桌面里设置：在别的会话里，macOS 的 sysadminctl 保存不了登录凭据（会报 SACSetAutoLoginPassword error:22）。$again"
+      ;;
+    *)
+      die "这个终端不在任何桌面登录会话里（例如经 SSH 登录，或在别的账户的终端里用 su - 切换过来）。自动登录要在 ${me} 自己的桌面里设置：在别的会话里，macOS 的 sysadminctl 保存不了登录凭据。$again"
+      ;;
+  esac
 }
 
 show_tradeoff() {

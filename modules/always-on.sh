@@ -108,3 +108,23 @@ defaults write /Library/Preferences/.GlobalPreferences com.apple.autologout.Auto
 # C, step 4.2. Checking for updates, their notifications, and the automatic
 # security data and background security updates are not touched.
 defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool false
+
+# On a freshly set up Mac the switch above was found on again after a
+# restart, while the same switch turned off in System Settings stayed off.
+# Apple documents no command-line way to set this switch without device
+# management, and nothing here can make the written value last: restarting
+# softwareupdated so that it reads the value again, as scripts in the wild
+# do, is refused while System Integrity Protection is on ("Operation not
+# permitted while System Integrity Protection is engaged", exit 150, on a
+# real M4 with macOS 26.6.2), which it is on any Mac where nobody turned
+# it off. So the value is only written and read back here. ./verify.sh says
+# whether it has lasted a restart, and the hand steps turn it off in System
+# Settings when it has not.
+if [ "$(defaults read /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates 2>/dev/null || true)" != 0 ]; then
+  echo "macsetup always-on: the switch for installing macOS updates does not read back as off; turn it off in System Settings > General > Software Update > Automatic Updates" >&2
+fi
+# When the switch was last written. ./verify.sh compares it with the last
+# startup: a value read before any restart since says nothing about whether
+# it lasts.
+date -u +%s >/var/db/macsetup/update-switch-written
+chmod 644 /var/db/macsetup/update-switch-written

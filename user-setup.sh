@@ -15,6 +15,10 @@
 #     preinstalled node lives in the read-only Nix store, where nobody can
 #     install, administrator or not.
 #
+# The Claude desktop app is not installed here: it goes into /Applications,
+# which needs an administrator, so bootstrap.sh installs it
+# (install-claude-desktop.sh). Its updates need no password in this account.
+#
 #   ./user-setup.sh              do it
 #   ./user-setup.sh --dry-run    only report what would be done
 #
@@ -113,6 +117,7 @@ step_verify() {
   ./verify.sh
 }
 
+banner
 info "Mac mini 部署：用户账户部分$(is_dry_run && printf '（演练模式，不改动任何东西）' || true)"
 step_check
 step_shell
@@ -121,11 +126,17 @@ step_verify
 
 if is_dry_run; then
   info "演练结束，没有任何改动。"
-elif window_sees_claude; then
-  info "用户账户部署完成。现在可以运行 claude 开始使用。"
 else
   info "用户账户部署完成。"
-  info "注意：这个终端窗口是在部署之前打开的，在它里面还找不到 claude 命令。"
-  info "请新开一个终端窗口（⌘N），或者在本窗口运行：exec zsh -l"
+  # Always said: on a real delivery the checks after this ran in the old
+  # window, found no claude, brew or npm commands there, and left a test
+  # package behind. Only a newly opened window reads the new ~/.zprofile.
+  if ! window_sees_claude; then
+    info "注意：这个终端窗口是在部署之前打开的，在它里面找不到 claude、brew 和 npm 装的命令。"
+  fi
+  info "接下来新开一个终端窗口（⌘N），之后的命令和检查都在新窗口里做；或者在本窗口运行：exec zsh -l"
   info "然后运行 claude 开始使用。"
+fi
+if ! is_dry_run && [ -e "$CLAUDE_DESKTOP_APP" ]; then
+  info "Claude 桌面版在「应用程序」里（${CLAUDE_DESKTOP_SHOWN}）：从启动台或聚焦搜索（⌘空格，输入 Claude）打开，第一次打开时由使用者登录自己的账户。"
 fi

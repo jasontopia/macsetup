@@ -19,6 +19,9 @@ AUTO_LOGIN_MARKER="$MACSETUP_DB_DIR/auto-login"
 # Where macOS keeps the automatic-login password. Root-only, and only
 # obfuscated: treat whatever is in it as readable by anyone with root.
 KCPASSWORD="$MACSETUP_SYSROOT/etc/kcpassword"
+# Written by the system activation each time it writes the switch for
+# installing macOS updates: when, in seconds since 1970.
+UPDATE_SWITCH_WRITTEN="$MACSETUP_DB_DIR/update-switch-written"
 
 GLOBAL_PREFS="/Library/Preferences/.GlobalPreferences"
 SOFTWARE_UPDATE_PREFS="/Library/Preferences/com.apple.SoftwareUpdate"
@@ -116,8 +119,45 @@ auto_login_marker() {
   sed -n "s/^$1=//p" "$AUTO_LOGIN_MARKER" | sed -n 1p
 }
 
+# The last startup, in seconds since 1970, or nothing.
+boot_epoch() {
+  { sysctl -n kern.boottime 2>/dev/null || true; } | sed -n 's/^{ sec = \([0-9]*\),.*/\1/p'
+}
+
 # True when the running system has the always-on settings and the two that
 # decide whether a power cut ends in a running Mac are really in effect.
 always_on_in_effect() {
   sys_declares_always_on "$1" && pm_is sleep 0 && pm_is autorestart 1
+}
+
+# Which login session this process runs in, as launchd sees it:
+#   own          this account's own graphical (Aqua) login session
+#   other <name> another account's graphical session: this account was
+#                reached with plain su (su <account>, without "-") from a
+#                Terminal there
+#   none         no graphical session at all: SSH, a login su (su - <account>)
+#                from a Terminal, or any other background session
+# Plain su keeps the desktop session it was started from; a login su - moves
+# into the target account's own background session (both seen on macOS
+# 26.6.2: managername Aqua with the caller's uid, and Background with the
+# target's uid). So the account running this and the desktop session it is
+# in can differ. macOS's sysadminctl could not store the automatic-login
+# password outside the account's own desktop session (seen on a real machine
+# under su -: "SACSetAutoLoginPassword error:22").
+login_session() {
+  local name uid me
+  name="$(launchctl managername 2>/dev/null || true)"
+  # An SSH login is a background session to launchd; the variables are a
+  # second sign of it, for a launchd that answers otherwise.
+  if [ "$name" != Aqua ] || [ -n "${SSH_CONNECTION:-}${SSH_TTY:-}" ]; then
+    printf 'none\n'
+    return 0
+  fi
+  uid="$(launchctl manageruid 2>/dev/null || true)"
+  me="$(id -u)"
+  if [ -n "$uid" ] && [ "$uid" = "$me" ]; then
+    printf 'own\n'
+  else
+    printf 'other %s\n' "$(id -un "$uid" 2>/dev/null || printf 'uid %s' "${uid:-?}")"
+  fi
 }

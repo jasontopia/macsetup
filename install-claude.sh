@@ -7,6 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 # shellcheck source=lib/common.sh
 . ./lib/common.sh
+banner
 
 claude_bin="$HOME/.local/bin/claude"
 # The literal text is what goes into ~/.zprofile.

@@ -30,7 +30,10 @@
     # so it must declare every account it manages, not only the account
     # that happens to run the deploy.
     machine = import ./machine.nix;
-    inherit (machine) primaryUser homebrewUser standardUser users;
+    inherit (machine) primaryUser homebrewUser standardUser opsUser users;
+    # The operators' SSH public keys (prepare.sh), none in a machine.nix
+    # written before they could be given.
+    opsKeys = machine.opsKeys or [ ];
     inherit (nixpkgs) lib;
 
     homeOf = name: "/Users/${name}";
@@ -45,6 +48,7 @@
   in
   assert lib.assertMsg (users != [ ]) "machine.nix: users must not be empty";
   assert lib.assertMsg (lib.elem standardUser users) "machine.nix: standardUser must be one of users";
+  assert lib.assertMsg (opsUser != standardUser) "machine.nix: opsUser must not be the user account";
   {
     darwinConfigurations."macsetup" =
       nix-darwin.lib.darwinSystem {
@@ -52,6 +56,8 @@
           home-manager.darwinModules.home-manager
           nix-homebrew.darwinModules.nix-homebrew
           ./modules/always-on.nix
+          (import ./modules/remote-access.nix { inherit standardUser opsUser opsKeys; })
+          (import ./modules/screen-sharing.nix { inherit opsUser standardUser; })
 
           ({ pkgs, ... }: {
             nixpkgs.hostPlatform = "aarch64-darwin";

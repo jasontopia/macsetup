@@ -22,6 +22,14 @@ sys_standard_user() {
   sed -n '1p' "$1/etc/macsetup/user" 2>/dev/null || true
 }
 
+# The maintenance administrator account the closure declares
+# (/etc/macsetup/ops once it is active, modules/screen-sharing.nix), or
+# nothing for a system built before it was recorded.
+sys_ops_user() {
+  [ -n "$1" ] || return 0
+  sed -n '1p' "$1/etc/macsetup/ops" 2>/dev/null || true
+}
+
 # Accounts whose Home Manager configuration the closure activates.
 sys_hm_users() {
   sed -n 's/^[[:space:]]*echo Activating home-manager configuration for \(.*\) >&2$/\1/p' \

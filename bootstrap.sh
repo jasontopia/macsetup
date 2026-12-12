@@ -6,7 +6,8 @@
 # user's account: the user account is a standard account without
 # administrator rights. It checks the machine, installs whatever is
 # missing, hands Homebrew to the user account, deploys the system
-# configuration, installs the machine monitor and verifies the result. Everything already in place is
+# configuration, installs the machine monitor and the Claude desktop app
+# and verifies the result. Everything already in place is
 # skipped, so it is safe to rerun after a failure.
 #
 #   ./bootstrap.sh --user <account>            do it
@@ -15,6 +16,9 @@
 #
 #   --ops <account>        the maintenance administrator account
 #                          this must run in (default macadmin, or MACSETUP_OPS_ACCOUNT)
+#   --ops-keys <file>      the operators' SSH public keys for that account, one
+#                          per line; replaces the ones the running system has
+#                          (an empty file removes them all)
 #   --machine-id <id>      the internal name the monitor records for this machine
 #                          (default: the one already configured, or a new random one)
 #   --hand-over-homebrew   also hand over a Homebrew that belongs to another
@@ -28,6 +32,9 @@
 # show its own install dialogs; those cannot be automated away.
 set -euo pipefail
 
+# Where it was started from: a file named on the command line is read from
+# there.
+start_dir="$PWD"
 cd "$(dirname "$0")"
 # shellcheck source=lib/common.sh
 . ./lib/common.sh
@@ -37,8 +44,12 @@ cd "$(dirname "$0")"
 . ./lib/always-on.sh
 # shellcheck source=lib/monitor.sh
 . ./lib/monitor.sh
+# shellcheck source=lib/remote-access.sh
+. ./lib/remote-access.sh
+# shellcheck source=lib/screen-sharing.sh
+. ./lib/screen-sharing.sh
 
-usage="用法：./bootstrap.sh --user <用户账户名> [--ops <运维管理员账户名>] [--machine-id <机器编号>] [--hand-over-homebrew] [--dry-run]"
+usage="用法：./bootstrap.sh --user <用户账户名> [--ops <运维管理员账户名>] [--ops-keys <运维公钥文件>] [--machine-id <机器编号>] [--hand-over-homebrew] [--dry-run]"
 std_user="${MACSETUP_USER:-}"
 # The default name is awaiting the owner's confirmation (docs/ONBOARDING.md,
 # 「五个设置问题的默认做法」).
@@ -58,6 +69,16 @@ while [ $# -gt 0 ]; do
       ops="$2"
       shift
       ;;
+    --ops-keys)
+      [ $# -ge 2 ] || die "--ops-keys 需要运维公钥文件。$usage"
+      case "$2" in
+        /*) MACSETUP_OPS_KEYS_FILE="$2" ;;
+        *) MACSETUP_OPS_KEYS_FILE="$start_dir/$2" ;;
+      esac
+      [ -f "$MACSETUP_OPS_KEYS_FILE" ] && [ -r "$MACSETUP_OPS_KEYS_FILE" ] || die "读不到运维公钥文件 ${2}。"
+      export MACSETUP_OPS_KEYS_FILE
+      shift
+      ;;
     --hand-over-homebrew) hand_over_foreign_brew=1 ;;
     --machine-id)
       [ $# -ge 2 ] || die "--machine-id 需要机器编号。$usage"
@@ -69,6 +90,17 @@ while [ $# -gt 0 ]; do
   shift
 done
 export MACSETUP_DRY_RUN
+
+# The operators' keys are read and counted before anything is installed, so
+# a wrong file stops the run at once and every run, a dry run on a blank
+# Mac included, says how many there are. prepare.sh reads the same file
+# again when it writes the configuration.
+ops_keys_n=""
+if [ -n "${MACSETUP_OPS_KEYS_FILE:-}" ]; then
+  ops_keys="$(ssh_public_keys "$MACSETUP_OPS_KEYS_FILE")" ||
+    die "运维公钥文件 ${MACSETUP_OPS_KEYS_FILE} 第 ${ops_keys##*$'\n'} 行不是 SSH 公钥。文件里每行放一把公钥（.pub 文件里的那一行），不要放私钥。"
+  ops_keys_n="$(printf '%s' "$ops_keys" | grep -c . || true)"
+fi
 
 # What a dry run could not actually install, so later steps know why
 # something is missing.
@@ -83,9 +115,22 @@ clt_installed() {
 nix_installed() { [ -x "$NIX_DEFAULT_BIN/nix" ]; }
 brew_installed() { [ -x "$BREW_PREFIX/bin/brew" ]; }
 
+# Homebrew's own installer, once its download is in place, writes the
+# system PATH entry (with sudo), runs a first `brew update --force` and, as
+# the very last thing it changes, records in its git configuration that the
+# analytics message was shown. An installer stopped earlier (on a real
+# machine: three mistyped passwords at the PATH entry) leaves a brew command
+# behind without them, so the command alone does not mean it is installed.
+brew_finished() {
+  [ "$(cat "$BREW_PATHS_FILE" 2>/dev/null)" = "$BREW_SHOWN/bin" ] &&
+    awk '/^\[/ { in_section = ($0 ~ /^\[homebrew\]/) }
+      in_section && $1 == "analyticsmessage" && $3 == "true" { found = 1 }
+      END { exit !found }' "$BREW_PREFIX/.git/config" 2>/dev/null
+}
+
 step_preflight() {
   local os_major free_gb
-  info "[1/7] 检查本机环境..."
+  info "[1/8] 检查本机环境..."
 
   [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ] ||
     die "仅支持 Apple Silicon Mac。"
@@ -105,6 +150,7 @@ step_preflight() {
   [ -n "$std_user" ] || std_user="macuser"
   check_standard_account "$std_user"
   export MACSETUP_USER="$std_user"
+  export MACSETUP_OPS_ACCOUNT="$ops"
 
   os_major="$(sw_vers -productVersion | cut -d. -f1)"
   [ "$os_major" -ge 14 ] 2>/dev/null ||
@@ -116,11 +162,34 @@ step_preflight() {
 
   ok "Apple Silicon，macOS $(sw_vers -productVersion)，可用空间 ${free_gb} GB"
   ok "运行部署的运维管理员账户：$(id -un)；用户账户（普通账户）：$std_user"
+  report_ops_keys
+}
+
+# How many operator keys the deploy will give the maintenance administrator
+# account: always when a file was given, and in every dry run.
+report_ops_keys() {
+  local current n
+  if [ -n "$ops_keys_n" ]; then
+    if [ "$ops_keys_n" -gt 0 ]; then
+      ok "运维公钥：${ops_keys_n} 把（${MACSETUP_OPS_KEYS_FILE}），部署后运维只能从运维网络用它们经 SSH 登录 ${ops}"
+    else
+      warn "运维公钥文件 ${MACSETUP_OPS_KEYS_FILE} 里没有公钥：部署后运维不能经 SSH 登录 ${ops}。"
+    fi
+    return 0
+  fi
+  is_dry_run || return 0
+  current="$(resolve_link "$CURRENT_SYSTEM_LINK")"
+  n="$(sys_ops_key_lines "$current" "$(sys_ops_user "$current")" | grep -c . || true)"
+  if [ "${n:-0}" -gt 0 ]; then
+    note "运维公钥：没有给出 --ops-keys，沿用当前系统配置里的 ${n} 把"
+  else
+    warn "运维公钥：0 把。没有给出 --ops-keys，部署后运维不能经 SSH 登录 ${ops}（用 --ops-keys <公钥文件> 给出）。"
+  fi
 }
 
 step_clt() {
   local label waited=0
-  info "[2/7] Xcode Command Line Tools..."
+  info "[2/8] Xcode Command Line Tools..."
   if clt_installed; then
     ok "已安装，跳过。"
     return 0
@@ -162,7 +231,7 @@ step_clt() {
 
 step_nix() {
   local work_dir
-  info "[3/7] Determinate Nix..."
+  info "[3/8] Determinate Nix..."
   if nix_installed; then
     ok "已安装，跳过（$("$NIX_DEFAULT_BIN/nix" --version)）。"
     return 0
@@ -189,9 +258,9 @@ step_nix() {
 
 step_brew() {
   local work_dir
-  info "[4/7] Homebrew..."
+  info "[4/8] Homebrew..."
   if brew_installed; then
-    ok "已安装。"
+    check_brew_finished
   elif is_dry_run; then
     printf '  [演练] 将执行：下载并校验 Homebrew 官方安装脚本（%s），然后安装\n' "$HOMEBREW_INSTALL_COMMIT"
     printf '  [演练] 安装后将把 %s 交给用户账户 %s\n' "$BREW_PREFIX" "$std_user"
@@ -199,16 +268,84 @@ step_brew() {
     return 0
   else
     work_dir="$(mktemp -d)"
-    info "下载并校验 Homebrew 官方安装脚本..."
-    fetch_verified "$HOMEBREW_INSTALL_URL" "$HOMEBREW_INSTALL_SHA256" "$work_dir/install.sh"
-    ensure_sudo "安装 Homebrew"
-    NONINTERACTIVE=1 /bin/bash "$work_dir/install.sh" ||
-      die "Homebrew 安装失败。按上面的提示处理后重新运行本命令即可。"
-    rm -rf "$work_dir"
-    brew_installed || die "Homebrew 安装后仍找不到 brew 命令。"
-    ok "安装完成。"
+    install_brew "$work_dir"
   fi
   hand_over_brew
+}
+
+# A brew command is there. Whether its installer finished, and if not, how
+# to finish it: run the installer again over this account's own unfinished
+# install, which it is made for (it fetches into the same place and does its
+# remaining steps); or, for one an earlier run already handed over, do its
+# last steps as the user account (finish_users_brew). Another account's
+# Homebrew is not touched here; hand_over_brew reports it.
+check_brew_finished() {
+  local owner
+  if brew_finished; then
+    ok "已安装。"
+    return 0
+  fi
+  owner="$(stat -f '%Su' "$BREW_PREFIX")"
+  if [ "$owner" = "$std_user" ]; then
+    finish_users_brew
+  elif [ "$owner" = "$(id -un)" ]; then
+    if is_dry_run; then
+      printf '  [演练] 上次的 Homebrew 安装没有做完（%s），将重新运行校验过的官方安装脚本（%s）把它做完\n' \
+        "$BREW_PATHS_FILE" "$HOMEBREW_INSTALL_COMMIT"
+      return 0
+    fi
+    warn "上次的 Homebrew 安装没有做完（没有系统 PATH 设置 ${BREW_PATHS_FILE}，或没有做完第一次 brew update），重新运行官方安装脚本把它做完。"
+    install_brew "$(mktemp -d)"
+  fi
+}
+
+# install_brew WORK_DIR: Homebrew's official installer, checked against its
+# pinned hash, run in WORK_DIR.
+install_brew() {
+  local work_dir="$1"
+  info "下载并校验 Homebrew 官方安装脚本..."
+  fetch_verified "$HOMEBREW_INSTALL_URL" "$HOMEBREW_INSTALL_SHA256" "$work_dir/install.sh"
+  ensure_sudo "安装 Homebrew"
+  # It asks sudo for itself several times, the last ones after its
+  # download: the authorization given just now is kept alive until it ends,
+  # so it does not ask again halfway through.
+  with_sudo_kept env NONINTERACTIVE=1 /bin/bash "$work_dir/install.sh" ||
+    die "Homebrew 安装失败。按上面的提示处理后重新运行本命令即可：没有做完的安装会被接着做完。"
+  rm -rf "$work_dir"
+  brew_installed || die "Homebrew 安装后仍找不到 brew 命令。"
+  brew_finished || die "Homebrew 安装脚本结束了，但没有做完它最后几步（${BREW_PATHS_FILE}、第一次 brew update）。保留上面的输出交给运维。"
+  ok "安装完成。"
+}
+
+# An earlier run handed an unfinished Homebrew over to the user account (the
+# brew command alone was taken for an installed Homebrew). Its installer
+# cannot be run again from here: it would take the folder back for this
+# account. So its last steps are done as it does them: the system PATH
+# entry as root, the first update as the account that owns Homebrew, then
+# its record that it has finished.
+finish_users_brew() {
+  local shown_bin="$BREW_SHOWN/bin"
+  if is_dry_run; then
+    printf '  [演练] 用户账户 %s 的 Homebrew 安装没有做完，将补上安装脚本的最后几步：写入 %s，以 %s 运行一次 brew update --force\n' \
+      "$std_user" "$BREW_PATHS_FILE" "$std_user"
+    return 0
+  fi
+  warn "用户账户 ${std_user} 的 Homebrew 是一次没有做完的安装（没有系统 PATH 设置，或没有做完第一次 brew update），补上安装脚本的最后几步。"
+  ensure_sudo "补完 Homebrew 的安装"
+  if [ "$(cat "$BREW_PATHS_FILE" 2>/dev/null)" != "$shown_bin" ]; then
+    { sudo mkdir -p "${BREW_PATHS_FILE%/*}" &&
+      printf '%s\n' "$shown_bin" | sudo /usr/bin/tee "$BREW_PATHS_FILE" >/dev/null &&
+      sudo chown root:wheel "$BREW_PATHS_FILE" && sudo chmod 644 "$BREW_PATHS_FILE"; } ||
+      die "未能写入 ${BREW_PATHS_FILE}。修复上面的错误后重新运行本命令即可。"
+  fi
+  # From /, which the user account can read; this account's folder it cannot.
+  (cd / && sudo -u "$std_user" -H "$BREW_PREFIX/bin/brew" update --force --quiet) ||
+    die "以用户账户 ${std_user} 运行 brew update 失败。检查网络后重新运行本命令即可。"
+  { sudo -u "$std_user" -H /usr/bin/git config --file "$BREW_PREFIX/.git/config" --replace-all homebrew.analyticsmessage true &&
+    sudo -u "$std_user" -H /usr/bin/git config --file "$BREW_PREFIX/.git/config" --replace-all homebrew.caskanalyticsmessage true; } ||
+    die "未能记下 Homebrew 安装已经做完。修复上面的错误后重新运行本命令即可。"
+  brew_finished || die "补完之后，Homebrew 的安装仍然没有做完。保留上面的输出交给运维。"
+  ok "Homebrew 的安装已补完。"
 }
 
 # Homebrew has exactly one owner, and only that account can install with
@@ -253,7 +390,7 @@ hand_over_brew() {
 }
 
 step_deploy() {
-  info "[5/7] 系统配置..."
+  info "[5/8] 系统配置..."
   if [ -n "$pending" ]; then
     printf '  [演练] 依赖尚未安装（%s），无法构建和检查系统配置；实际运行时会在此构建、检查并切换。\n' "${pending# }"
     return 0
@@ -264,7 +401,7 @@ step_deploy() {
 # The machine monitor (monitor.sh, docs/monitoring.md): part of every setup,
 # so a new machine is fully ready after this one run.
 step_monitor() {
-  info "[6/7] 监测程序..."
+  info "[6/8] 监测程序..."
   if [ -n "$pending" ] || { is_dry_run && [ -z "$(resolve_link "$CURRENT_SYSTEM_LINK")" ]; }; then
     printf '  [演练] 将安装并启动监测程序（launchd 服务 com.macsetup.monitor，每 5 分钟记录一次）\n'
     return 0
@@ -272,8 +409,18 @@ step_monitor() {
   ./monitor.sh install ${machine_id:+--machine-id "$machine_id"}
 }
 
+# The Claude desktop app, from Anthropic's installer package into
+# /Applications (install-claude-desktop.sh). Not part of the system
+# configuration: it is only ever added when missing, never replaced, so it
+# changes nothing that is already there. Without a network connection it is
+# left out and the verification reports it; a rerun installs it.
+step_claude_desktop() {
+  info "[7/8] Claude 桌面版..."
+  ./install-claude-desktop.sh --user "$std_user" || true
+}
+
 step_verify() {
-  info "[7/7] 验证..."
+  info "[8/8] 验证..."
   if is_dry_run; then
     printf '  [演练] 演练模式不做部署后验证。\n'
     return 0
@@ -281,6 +428,7 @@ step_verify() {
   ./verify.sh
 }
 
+banner
 info "Mac mini 部署：系统部分$(is_dry_run && printf '（演练模式，不改动系统）' || true)"
 step_preflight
 step_clt
@@ -289,6 +437,7 @@ use_nix_and_brew_path
 step_brew
 step_deploy
 step_monitor
+step_claude_desktop
 step_verify
 
 if is_dry_run; then
@@ -296,4 +445,10 @@ if is_dry_run; then
 else
   info "系统部分部署完成。"
   info "接下来在用户账户 ${std_user} 里运行用户入口命令（docs/hand-steps.md 第 13 步，或由运维给出），装好 Claude Code 和 brew、npm 的使用环境。"
+  if sys_declares_remote_access "$(resolve_link "$CURRENT_SYSTEM_LINK")"; then
+    info "交付时由运维把本机登录到运维网络（之后一直不退出），并放入使用者的 SSH 公钥（docs/hand-steps.md 第十部分）。"
+    info "这个终端窗口是部署之前打开的，在它里面直接输入 tailscale 找不到：用完整路径 ${TS_SHOWN}，或新开一个终端窗口。"
+  fi
+  # deliver.sh lists them itself, after the network join.
+  [ "${MACSETUP_PERSON_STEPS_LATER:-}" = 1 ] || person_steps "$std_user" "$(resolve_link "$CURRENT_SYSTEM_LINK")"
 fi

@@ -10,6 +10,10 @@
 
 MON_LABEL="com.macsetup.monitor"
 MON_PLIST="$MACSETUP_SYSROOT/Library/LaunchDaemons/$MON_LABEL.plist"
+# The SSH login watch: the same program, kept running by its own service
+# (macsetup-monitor ssh-watch).
+MON_SSH_LABEL="com.macsetup.monitor-ssh"
+MON_SSH_PLIST="$MACSETUP_SYSROOT/Library/LaunchDaemons/$MON_SSH_LABEL.plist"
 MON_DIR="$MACSETUP_SYSROOT/Library/Application Support/macsetup/monitor"
 MON_PROG="$MON_DIR/macsetup-monitor"
 MON_SCHEMA="$MON_DIR/schema.txt"
@@ -25,6 +29,7 @@ MON_STALE_SECONDS=900
 
 mon_installed() { [ -e "$MON_PLIST" ] && [ -e "$MON_PROG" ]; }
 mon_loaded() { launchctl print "system/$MON_LABEL" >/dev/null 2>&1; }
+mon_ssh_loaded() { launchctl print "system/$MON_SSH_LABEL" >/dev/null 2>&1; }
 
 # mon_status KEY: one value of the status file, or nothing.
 mon_status() { [ -r "$MON_STATUS" ] || return 0; sed -n "s/^$1=//p" "$MON_STATUS" 2>/dev/null | head -n 1; }
@@ -65,6 +70,46 @@ mon_plist_text() {
   <string>$MON_DIR/state/launchd.log</string>
   <key>StandardErrorPath</key>
   <string>$MON_DIR/state/launchd.log</string>
+</dict>
+</plist>
+EOF
+}
+
+# The SSH login watch's LaunchDaemon: always running, started again by
+# launchd whenever it ends.
+mon_ssh_plist_text() {
+  cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$MON_SSH_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$MON_PROG</string>
+    <string>ssh-watch</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/dev/null</string>
+  <key>StandardErrorPath</key>
+  <string>/dev/null</string>
 </dict>
 </plist>
 EOF

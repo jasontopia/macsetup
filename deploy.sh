@@ -18,6 +18,11 @@ cd "$(dirname "$0")"
 . ./lib/system-guard.sh
 # shellcheck source=lib/always-on.sh
 . ./lib/always-on.sh
+# shellcheck source=lib/remote-access.sh
+. ./lib/remote-access.sh
+# shellcheck source=lib/screen-sharing.sh
+. ./lib/screen-sharing.sh
+banner
 
 use_nix_and_brew_path
 
@@ -93,8 +98,29 @@ if sys_declares_always_on "$new_system" && [ ! -e "$ALWAYS_ON_BEFORE" ]; then
   always_on_due=1
 fi
 
+# The same for Tailscale and Remote Login.
+remote_access_due=0
+if sys_declares_remote_access "$new_system" && [ ! -e "$REMOTE_ACCESS_BEFORE" ]; then
+  remote_access_due=1
+fi
+
+# Operator SSH into the maintenance administrator account: new on this
+# Mac, or with other keys than now.
+ops_ssh_due=0
+if sys_declares_ops_ssh "$new_system" && { ! sys_declares_ops_ssh "$current_system" ||
+  [ "$(sys_ops_key_lines "$current_system" "$(sys_ops_user "$current_system")")" != \
+    "$(sys_ops_key_lines "$new_system" "$(sys_ops_user "$new_system")")" ]; }; then
+  ops_ssh_due=1
+fi
+
+# The same for Screen Sharing.
+screen_sharing_due=0
+if sys_declares_screen_sharing "$new_system" && [ ! -e "$SCREEN_SHARING_BEFORE" ]; then
+  screen_sharing_due=1
+fi
+
 if [ "$current_system" = "$new_system" ] && [ "$profile_system" = "$new_system" ] &&
-  [ "$always_on_due" = "0" ]; then
+  [ "$always_on_due" = "0" ] && [ "$remote_access_due" = "0" ] && [ "$screen_sharing_due" = "0" ]; then
   ok "新配置已经是当前系统，无需切换。"
   exit 0
 fi
@@ -120,6 +146,33 @@ if [ "$always_on_due" = "1" ]; then
   note "关闭「自动安装 macOS 更新」的开关，更新改为在维护时段由人安装（这个开关在 macOS 27 上能否挡住自动安装和重启，尚未在真机验证，见 docs/test-plan.md C 节阶段 4 的 4.2）；检查更新、更新通知和安全数据的自动安装不变"
   note "改动前的原值会记录在 ${ALWAYS_ON_BEFORE}，可用 ./rollback.sh 恢复"
 fi
+if [ "$remote_access_due" = "1" ]; then
+  info "本次切换会安装 Tailscale 并打开远程登录（SSH）。它们对整机生效："
+  note "安装 Tailscale，作为系统服务开机即运行；交付时由运维登录运维网络，之后一直不退出（docs/hand-steps.md 第十部分），用户账户不能更改它的设置"
+  note "Tailscale 自带的 SSH 服务器彻底关闭"
+  note "打开「远程登录」，只允许用户账户 $(sys_standard_user "$new_system") 用密钥登录，不能用密码；另外只有运维能从运维网络用运维公钥登录运维管理员账户 $(sys_ops_user "$new_system")；其他账户（包括机主）都不能通过 SSH 登录"
+  note "改动前远程登录的状态会记录在 ${REMOTE_ACCESS_BEFORE}，可用 ./rollback.sh 恢复"
+fi
+if [ "$ops_ssh_due" = "1" ]; then
+  ops_keys_n="$(sys_ops_key_lines "$new_system" "$(sys_ops_user "$new_system")" | wc -l | tr -d ' ')"
+  info "本次切换让运维可以经 SSH 登录运维管理员账户 $(sys_ops_user "$new_system")："
+  note "只能从运维网络（Tailscale 的地址）连，只能用配置的运维公钥，不能用密码；这个账户自己的 ~/.ssh/authorized_keys 不起作用"
+  if [ "$ops_keys_n" -gt 0 ]; then
+    note "配置的运维公钥：${ops_keys_n} 把，每把只能从运维网络用，只能开终端，不能转发端口"
+  else
+    note "现在没有配置运维公钥，运维还不能经 SSH 登录。用 ./bootstrap.sh --ops-keys <公钥文件> 给出（docs/hand-steps.md 第十部分）"
+  fi
+  note "用户账户 $(sys_standard_user "$new_system") 的 SSH 不变；./rollback.sh 回到之前的系统配置时一起去掉"
+fi
+if [ "$screen_sharing_due" = "1" ]; then
+  info "本次切换会打开屏幕共享，作为运维的后备通道。它对整机生效："
+  note "打开「屏幕共享」，「仅这些用户」只有运维管理员账户 $(sys_ops_user "$new_system") 和用户账户 $(sys_standard_user "$new_system")，不含管理员组，不是「所有用户」"
+  note "在从没有人在「系统设置」里打开过屏幕共享的 Mac 上，这样打开的屏幕共享会拒绝连接，直到有人在「系统设置 > 通用 > 共享」里把它关掉再打开一次（F-20）：这一步要由人来做，部署结束时会再列出"
+  note "关闭「VNC 显示程序可以使用密码控制屏幕」；「远程管理」打开着时部署停下，什么都不改"
+  note "UU远程 的后台代理在运维管理员账户 $(sys_ops_user "$new_system") 里关闭；用户账户里的不变。交付时还要在那个桌面里关闭 UU远程 自己的「开机自动启动」（docs/hand-steps.md 第十部分）"
+  note "在运维管理员账户 $(sys_ops_user "$new_system") 的桌面里打开的 UU远程 会让用户账户的 UU远程 无法被控，直到重启；关掉它自己的「开机自动启动」之前不要登录那个桌面"
+  note "改动前的状态会记录在 ${SCREEN_SHARING_BEFORE}，可用 ./rollback.sh 恢复"
+fi
 
 if is_dry_run; then
   info "[演练] 将把系统切换到 ${new_system}（未执行）。"
@@ -127,7 +180,7 @@ if is_dry_run; then
 fi
 
 if [ -n "$current_system" ]; then
-  if [ "$always_on_due" = "1" ]; then
+  if [ "$always_on_due" = "1" ] || [ "$remote_access_due" = "1" ] || [ "$screen_sharing_due" = "1" ] || [ "$ops_ssh_due" = "1" ]; then
     confirm "将切换整机的系统配置，并启用上面列出的整机设置（已确认现有账户的配置保持不变）。继续？" ||
       die "已取消，系统没有任何改动。"
   else
@@ -173,9 +226,16 @@ if [ "$activated" != "1" ] || [ "$(resolve_link "$CURRENT_SYSTEM_LINK")" != "$ne
   # configuration without them has put them back already; in every other
   # case (the same configuration, an earlier one that carries them too, or
   # none at all) it is done here, so a failed activation leaves none behind.
-  if [ "$always_on_due" = "1" ] && [ -e "$ALWAYS_ON_BEFORE" ]; then
-    info "正在把 7×24 在线设置恢复为原值..."
-    ./rollback.sh --auto --settings ||
+  # Only what this activation applied for the first time: settings that an
+  # earlier deploy applied (Remote Login on a Mac already handed over, for
+  # one) stay as they are.
+  restore_parts=""
+  [ "$always_on_due" = "1" ] && [ -e "$ALWAYS_ON_BEFORE" ] && restore_parts="$restore_parts,always-on"
+  [ "$remote_access_due" = "1" ] && [ -e "$REMOTE_ACCESS_BEFORE" ] && restore_parts="$restore_parts,remote-access"
+  [ "$screen_sharing_due" = "1" ] && [ -e "$SCREEN_SHARING_BEFORE" ] && restore_parts="$restore_parts,screen-sharing"
+  if [ -n "$restore_parts" ]; then
+    info "正在把整机设置恢复为原值..."
+    ./rollback.sh --auto --settings --only "${restore_parts#,}" ||
       die "自动恢复设置失败。请联系运维，并保留以上全部输出。"
   fi
   if [ "$rolled_back" = "1" ]; then

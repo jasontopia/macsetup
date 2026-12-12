@@ -11,6 +11,10 @@
 #                                        check record files against schema.txt
 #                                        and the hash chain (any account, also
 #                                        on copies taken off the machine)
+#   macsetup-monitor evidence --from T --to T [FILE...]
+#                                        what the record says about one time
+#                                        window (any account that can read the
+#                                        records, also on downloaded copies)
 #   macsetup-monitor configure KEY=VALUE...  change the configuration (root)
 #   macsetup-monitor set-credential          store the upload credential, two lines
 #                                        on stdin (root)
@@ -31,7 +35,10 @@ MACSETUP_SYSROOT="${MACSETUP_SYSROOT:-}"
 LC_ALL=C
 export PATH LC_ALL
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
+# The folder of this file (dirname, without starting a process).
+HERE="${0%/*}"
+[ "$HERE" != "$0" ] || HERE=.
+HERE="$(cd "${HERE:-/}" && pwd)"
 SCHEMA="$HERE/schema.txt"
 MON_DIR="$MACSETUP_SYSROOT/Library/Application Support/macsetup/monitor"
 CONFIG="$MON_DIR/config"
@@ -42,12 +49,29 @@ STATE="$MON_DIR/state"
 LOG="$STATE/monitor.log"
 STATUS="$MACSETUP_SYSROOT/var/db/macsetup/monitor-status"
 CURRENT_SYSTEM="$MACSETUP_SYSROOT/run/current-system"
-VERSION=1
+# The SSH login watch (cmd_ssh_watch): when it started and its process,
+# and what it saw, one file per hour.
+SSH_WATCH="$STATE/ssh-watch"
+SSH_SEEN="$STATE/ssh"
+VERSION=2
 ZERO_HASH="0000000000000000000000000000000000000000000000000000000000000000"
 CLAUDE_TEAM="Q6L2SF6YDW"
+# The remote-desktop program: where its app is installed, and the developer
+# team that signs it.
+UU_APP="/Applications/UURemote.app"
+UU_TEAM="PU9BNSBJW7"
+# Tailscale and Remote Login as the system configuration installs them
+# (modules/remote-access.nix): its launchd services, and the command of the
+# running system.
+TS_LABEL="com.tailscale.tailscaled"
+SSHD_LABEL="com.openssh.sshd"
+TS_CLI="$CURRENT_SYSTEM/sw/bin/tailscale"
+# macOS's own Screen Sharing, which the system configuration turns on for
+# the operators (modules/screen-sharing.nix).
+SS_LABEL="com.apple.screensharing"
 DAY_SECONDS=86400
 
-CONFIG_KEYS="MACHINE_ID STD_USER UPLOAD_ENDPOINT UPLOAD_BUCKET UPLOAD_REGION OTS_URL TSA_URL CHECK_APPS RETENTION_DAYS ALLOW_SIGNERS API_RANGES NAME_LIST CPU_EXEMPT DETAIL_ADDRESSES DETAIL_FINGERPRINT"
+CONFIG_KEYS="MACHINE_ID STD_USER UPLOAD_ENDPOINT UPLOAD_BUCKET UPLOAD_REGION OTS_URL TSA_URL CHECK_APPS RETENTION_DAYS ALLOW_SIGNERS API_RANGES NAME_LIST CPU_EXEMPT LISTEN_ALLOW DETAIL_ADDRESSES DETAIL_FINGERPRINT OPS_NETWORK"
 
 # Defaults. Nothing here sends anything anywhere: without UPLOAD_ENDPOINT and
 # UPLOAD_BUCKET the records stay on this machine, and without OTS_URL or
@@ -71,10 +95,22 @@ C_API_RANGES="160.79.104.0/23 153.61.224.0/22 2607:6bc0::/48"
 C_NAME_LIST="miner:xmrig,xmr-stak,cpuminer,minerd,t-rex,lolminer,nbminer,gminer,ethminer,nanominer,phoenixminer,teamredminer,srbminer-multi tunnel:frpc,frps,ngrok,cloudflared,bore,chisel,rathole,npc,zrok,tailscale,tailscaled,zerotier-one proxy:sing-box,xray,v2ray,clash,clash-meta,mihomo,gost,ss-local,ss-server,sslocal,ssserver,trojan,trojan-go,hysteria,brook,naive,3proxy,squid,privoxy,tinyproxy bandwidth:honeygain,packetstream,peer2profit,pawns-cli,earnapp,repocket,traffmonetizer,bitping"
 # Busy programs that are normal on a developer's machine.
 C_CPU_EXEMPT="clang clang++ cc1 cc1plus cc ld ld64 swift swift-frontend swiftc rustc cargo go gcc g++ make ninja cmake xcodebuild ibtool actool node bun deno python3 ffmpeg mds_stores mdworker mdworker_shared kernel_task WindowServer"
-# Beyond the website's sentence; each needs the owner's decision before it
+# Programs whose listening sockets do not raise external_listen:
+# <signer>:<absolute path of the program's own file>, where the signer is
+# "apple" (Apple's own software) or a developer team. A process is one of
+# them only by that file and its code signature, never by its name: see
+# known_programs. They stay in the record like every other program.
+# replicatord is Apple's (iPhone Mirroring and Continuity, from macOS 27 on):
+# it keeps a UDP socket open in every account's desktop.
+C_LISTEN_ALLOW="apple:/usr/libexec/rapportd apple:/usr/libexec/sharingd apple:/System/Library/PrivateFrameworks/ReplicatorCore.framework/Support/replicatord $UU_TEAM:$UU_APP/Contents/Helpers/UURemoteServer"
+# Beyond the default record set; each needs the owner's decision before it
 # is turned on (docs/monitoring.md).
 C_DETAIL_ADDRESSES=0
 C_DETAIL_FINGERPRINT=0
+# The operators' Tailscale network, by its DNS name (<name>.ts.net). Set at
+# handover (docs/hand-steps.md part 10); from then on the Mac must stay in
+# it. Compared each round, never recorded.
+C_OPS_NETWORK=""
 
 CPU_LIMIT=80
 CPU_SECONDS=7200
@@ -82,7 +118,30 @@ GPU_LIMIT=80
 API_SECONDS=3600
 BURST_REMOTES=500
 GAP_SECONDS=900
+# Tailscale out of the operators' network this long raises tailscale_down.
+TS_DOWN_SECONDS=900
+# Failed Screen Sharing logins of one account within one hour that raise
+# screensharing_failed_logins.
+SS_FAIL_LIMIT=5
+# Apple's own welcome screens (after a macOS upgrade, or at an account's
+# first login) open in the user account's desktop this long raise
+# setup_assistant: until someone clicks through them, the desktop and the
+# remote-desktop program do not start.
+SETUP_ASSISTANT_APP="/System/Library/CoreServices/Setup Assistant.app/Contents/MacOS/Setup Assistant"
+SETUP_ASSISTANT_SECONDS=600
+# Where macOS keeps its own version and build.
+SYSTEM_VERSION_PLIST="$MACSETUP_SYSROOT/System/Library/CoreServices/SystemVersion.plist"
+# A day's file whose timestamp did not come back is sent again, first 5
+# minutes later, then each time twice as long after (at most 2 hours), until
+# the end of the next day (UTC). Only then is it given up and an alert
+# raised.
+STAMP_RETRY_FIRST=300
+STAMP_RETRY_MAX=7200
 DETAIL_SECONDS=86400
+# The search of the user's home for changed files stops after this many
+# seconds. (Tests shorten it; on a machine it is fixed.)
+HOME_SCAN_SECONDS=30
+[ -z "$MACSETUP_SYSROOT" ] || HOME_SCAN_SECONDS="${MACSETUP_HOME_SCAN_SECONDS:-30}"
 
 die() {
   printf '错误：%s\n' "$*" >&2
@@ -101,12 +160,33 @@ now_epoch() {
 iso() { date -u -r "$1" '+%Y-%m-%dT%H:%M:%SZ'; }
 day_of() { date -u -r "$1" '+%Y-%m-%d'; }
 
-log_line() {
-  [ -d "$STATE" ] || return 0
-  printf '%s %s\n' "$(iso "${NOW:-$(now_epoch)}")" "$*" >>"$LOG"
+# The round's time, set once by set_now: epoch seconds, and the same as
+# UTC text and as the UTC day. A round asks for them many times; date runs
+# once.
+NOW=""
+NOW_ISO=""
+NOW_DAY=""
+set_now() {
+  NOW="$(now_epoch)"
+  NOW_ISO="$(iso "$NOW")"
+  NOW_DAY="${NOW_ISO%%T*}"
 }
 
-sha256_stdin() { openssl dgst -sha256 | awk '{ print $NF }'; }
+log_line() {
+  [ -d "$STATE" ] || return 0
+  if [ -n "$NOW_ISO" ]; then
+    printf '%s %s\n' "$NOW_ISO" "$*" >>"$LOG"
+  else
+    printf '%s %s\n' "$(iso "${NOW:-$(now_epoch)}")" "$*" >>"$LOG"
+  fi
+}
+
+# The last word of openssl's answer is the hash.
+sha256_stdin() {
+  local out
+  out="$(openssl dgst -sha256)"
+  printf '%s\n' "${out##* }"
+}
 hex_of() { od -An -v -tx1 | tr -d ' \n'; }
 
 # hmac_hex KEYHEX: HMAC-SHA256 of stdin. Built from plain SHA-256 so that no
@@ -190,11 +270,70 @@ function iso(e,   d, s, z, era, doe, yoe, y, doy, mp, dd, mm) {
   return sprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", y, mm, dd, int(s / 3600), int(s % 3600 / 60), s % 60)
 }
 function safe(v) { return (v ~ /^[A-Za-z0-9._@+-]+$/ && length(v) <= 64) ? v : "(other)" }
+# One of the sshd lines that decide an SSH connection: it logged in (SC_OK 1),
+# or it tried an account and did not (SC_OK 0); the account it named, and
+# the source address and port. A refused key shows only as the connection
+# closing before login, an unknown account as "Invalid user" and more.
+function ssh_conn(msg,   w) {
+  split(msg, w, " ")
+  if (msg ~ /^Accepted [^ ]+ for [^ ]+ from [^ ]+ port [0-9]+/) { SC_OK = 1; SC_ACCT = w[4]; SC_ADDR = w[6]; SC_PORT = w[8]; return 1 }
+  SC_OK = 0
+  if (msg ~ /^Failed [^ ]+ for invalid user [^ ]+ from [^ ]+ port [0-9]+/) { SC_ACCT = w[6]; SC_ADDR = w[8]; SC_PORT = w[10]; return 1 }
+  if (msg ~ /^Failed [^ ]+ for [^ ]+ from [^ ]+ port [0-9]+/) { SC_ACCT = w[4]; SC_ADDR = w[6]; SC_PORT = w[8]; return 1 }
+  if (msg ~ /^Invalid user [^ ]+ from [^ ]+ port [0-9]+/) { SC_ACCT = w[3]; SC_ADDR = w[5]; SC_PORT = w[7]; return 1 }
+  if (msg ~ /^(Connection closed by|Disconnected from) (authenticating|invalid) user [^ ]+ [^ ]+ port [0-9]+/) { SC_ACCT = w[6]; SC_ADDR = w[7]; SC_PORT = w[9]; return 1 }
+  return 0
+}
+# The time of a log line in ndjson, as epoch seconds; -1 without one.
+function ndjson_epoch(l,   ts, p, z) {
+  if (!match(l, /"timestamp":"[0-9-]+ [0-9:.]+[-+][0-9]+"/)) return -1
+  ts = substr(l, RSTART + 13, RLENGTH - 14); split(ts, p, /[- :.+]/)
+  z = substr(ts, length(ts) - 4)
+  return epoch_of(p[1], p[2], p[3], p[4], p[5], p[6], z)
+}
+# The message of a log line in ndjson, unescaped; "" without one.
+function ndjson_msg(l,   msg) {
+  if (!match(l, /"eventMessage":"([^"\\]|\\.)*"/)) return ""
+  msg = substr(l, RSTART + 16, RLENGTH - 17); gsub(/\\\//, "/", msg); gsub(/\\"/, "\"", msg)
+  return msg
+}
 '
 
-# A JSON string from bash.
-jstr() { JV="$1" awk "$AWK_LIB"'BEGIN { printf "%s", jstr(ENVIRON["JV"]) }'; }
+# A JSON string from bash, the same as jstr in AWK_LIB (LC_ALL=C, so
+# [[:cntrl:]] is the same set of bytes): jstr_to VAR TEXT sets VAR, without
+# a subshell; jstr TEXT prints it.
+jstr_to() {
+  local s="$2"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//[[:cntrl:]]/ }"
+  printf -v "$1" '"%s"' "$s"
+}
+jstr() {
+  local j
+  jstr_to j "$1"
+  printf '%s' "$j"
+}
 jbool() { if [ "$1" = 1 ]; then printf true; else printf false; fi; }
+# jbool_to VAR 0|1: the same, into VAR.
+jbool_to() { if [ "$2" = 1 ]; then printf -v "$1" true; else printf -v "$1" false; fi; }
+
+# json_lines_to VAR TEXT MAX: the lines of TEXT, at most MAX, as a JSON
+# array of strings: what printing TEXT into awk, one jstr per line, gives.
+json_lines_to() {
+  local rest="$2" max="$3" line j out="" sep="" n=0 nl=$'\n'
+  while [ -n "$rest" ] && [ "$n" -lt "$max" ]; do
+    case "$rest" in
+      *"$nl"*) line="${rest%%"$nl"*}"; rest="${rest#*"$nl"}" ;;
+      *) line="$rest"; rest="" ;;
+    esac
+    jstr_to j "$line"
+    out="$out$sep$j"
+    sep=","
+    n=$((n + 1))
+  done
+  printf -v "$1" '[%s]' "$out"
+}
 
 # ------------------------------------------------------------ configuration
 
@@ -213,7 +352,9 @@ config_valid() {
     API_RANGES) re='^[0-9A-Fa-f:./ ]*$' ;;
     NAME_LIST) re='^[A-Za-z0-9 :,._+-]*$' ;;
     CPU_EXEMPT) re='^[A-Za-z0-9 ._+-]*$' ;;
+    LISTEN_ALLOW) re='^(apple|[A-Z0-9]{10}):/[A-Za-z0-9/._+-]+( (apple|[A-Z0-9]{10}):/[A-Za-z0-9/._+-]+)*$' ;;
     DETAIL_ADDRESSES | DETAIL_FINGERPRINT) re='^[01]$' ;;
+    OPS_NETWORK) re='^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$' ;;
     *) return 1 ;;
   esac
   [[ $2 =~ $re ]]
@@ -249,6 +390,8 @@ detail_options() {
   [ "$C_DETAIL_FINGERPRINT" != 1 ] || o="$o DETAIL_FINGERPRINT"
   printf '%s' "${o# }"
 }
+# The same, set once a round after the configuration is read.
+DETAIL_OPTS=""
 
 upload_configured() { [ -n "$C_UPLOAD_ENDPOINT" ] && [ -n "$C_UPLOAD_BUCKET" ]; }
 
@@ -282,8 +425,13 @@ cmd_configure() {
   mv "$tmp" "$CONFIG"
   # The next round does its hourly part (events, upload) at once.
   rm -f "$STATE/hourly"
+  # The operators' network is said to be set, never shown.
   while IFS= read -r line; do
-    case "$line" in '#'* | '') ;; *) printf '  %s\n' "$line" ;; esac
+    case "$line" in
+      '#'* | '') ;;
+      OPS_NETWORK=*) printf '  OPS_NETWORK=（已设置，不显示）\n' ;;
+      *) printf '  %s\n' "$line" ;;
+    esac
   done <"$CONFIG"
 }
 
@@ -331,7 +479,7 @@ function pstr(   c, out) {
   }
   err("unterminated string"); return out
 }
-function leaf(path, type, v) { nl++; lp[nl] = path; lt[nl] = type; if (path == "kind") kind = v }
+function leaf(path, type, v) { nl++; lp[nl] = path; lt[nl] = type; lv[nl] = v; if (path == "kind") kind = v }
 function pval(path,   c, key, start) {
   if (nerr) return
   ws(); c = substr(s, i, 1)
@@ -375,7 +523,7 @@ BEGIN {
 }
 {
   s = $0; len = length(s); i = 1; nerr = 0; nl = 0; kind = ""
-  split("", top); split("", lp); split("", lt)
+  split("", top); split("", lp); split("", lt); split("", lv)
   pval("")
   ws(); if (!nerr && i <= len) err("trailing text")
   if (!nerr) {
@@ -388,6 +536,8 @@ BEGIN {
     p = lp[k]
     if (p !~ /^data(\.|\[|$)/) t = allow["*" SUBSEP p]; else t = allow[kind SUBSEP p]
     if (t == "") err("field not in the schema for " kind ": " p)
+    # "measure": a number, or "unknown" when it could not be read.
+    else if (t == "measure") { if (lt[k] != "number" && !(lt[k] == "string" && lv[k] == "unknown")) err("field " p " is " lt[k] ", the schema says a number or \"unknown\"") }
     else if (t != lt[k]) err("field " p " is " lt[k] ", the schema says " t)
   }
   if (nerr) bad++
@@ -407,11 +557,60 @@ LAST_HASH="$ZERO_HASH"
 LAST_TS=0
 REJECTED=0
 
+# text_of VAR FILE: VAR gets what "$(cat FILE 2>/dev/null)" would, without
+# starting a process.
+text_of() {
+  local line text="" nl=$'\n'
+  if [ -r "$2" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do text="$text$line$nl"; done <"$2"
+  fi
+  while [ "${text%"$nl"}" != "$text" ]; do text="${text%"$nl"}"; done
+  printf -v "$1" '%s' "$text"
+}
+
+# kv_read FILE VALUE_RE KEY...: for each KEY, the variable KV_<KEY> gets
+# what "$(sed -n 's/^KEY=\(VALUE\)$/\1/p' FILE)" would: the values of the
+# KEY=value lines whose value matches VALUE_RE (any value when it is
+# empty), one per line, without the newlines at the end. Empty when there
+# is none. No process is started.
+# The keys read with it.
+KV_seq=""
+KV_hash=""
+KV_ts=""
+KV_recent_api=""
+KV_recent_exp=""
+KV_ok=""
+KV_error=""
+kv_read() {
+  local file="$1" vre="$2" line key name v nl=$'\n'
+  shift 2
+  for key; do printf -v "KV_$key" '%s' ""; done
+  [ -r "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    for key; do
+      case "$line" in
+        "$key="*)
+          v="${line#"$key="}"
+          [ -z "$vre" ] || [[ $v =~ $vre ]] || continue
+          name="KV_$key"
+          printf -v "$name" '%s%s\n' "${!name}" "$v" ;;
+      esac
+    done
+  done <"$file"
+  for key; do
+    name="KV_$key"
+    v="${!name}"
+    while [ "${v%"$nl"}" != "$v" ]; do v="${v%"$nl"}"; done
+    printf -v "$name" '%s' "$v"
+  done
+}
+
 load_chain() {
   [ -r "$STATE/chain" ] || return 1
-  LAST_SEQ="$(sed -n 's/^seq=//p' "$STATE/chain")"
-  LAST_HASH="$(sed -n 's/^hash=//p' "$STATE/chain")"
-  LAST_TS="$(sed -n 's/^ts=//p' "$STATE/chain")"
+  kv_read "$STATE/chain" "" seq hash ts
+  LAST_SEQ="$KV_seq"
+  LAST_HASH="$KV_hash"
+  LAST_TS="$KV_ts"
   [[ $LAST_SEQ =~ ^[0-9]+$ ]] && [[ $LAST_HASH =~ ^[0-9a-f]{64}$ ]] && [[ $LAST_TS =~ ^[0-9]+$ ]] || {
     log_line "链的状态文件损坏，从序号 0 重新开始。"
     LAST_SEQ=0
@@ -430,16 +629,18 @@ save_chain() {
 # record before it. A record the schema does not allow is not written; a
 # notice saying so is written in its place.
 emit() {
-  local kind="$1" data="$2" seq line file
+  local kind="$1" data="$2" seq line file machine about
   seq=$((LAST_SEQ + 1))
-  line="{\"v\":$VERSION,\"seq\":$seq,\"machine\":$(jstr "$C_MACHINE_ID"),\"ts\":\"$(iso "$NOW")\",\"prev\":\"$LAST_HASH\",\"kind\":\"$kind\",\"data\":$data}"
-  if ! printf '%s\n' "$line" | validate_records "$kind" "$(detail_options)" 2>>"$LOG"; then
+  jstr_to machine "$C_MACHINE_ID"
+  line="{\"v\":$VERSION,\"seq\":$seq,\"machine\":$machine,\"ts\":\"$NOW_ISO\",\"prev\":\"$LAST_HASH\",\"kind\":\"$kind\",\"data\":$data}"
+  if ! printf '%s\n' "$line" | validate_records "$kind" "$DETAIL_OPTS" 2>>"$LOG"; then
     REJECTED=$((REJECTED + 1))
     log_line "一条 ${kind} 记录含有字段清单以外的内容，没有写入。"
-    [ "$kind" = notice ] || emit notice "{\"event\":\"record_rejected\",\"about\":$(jstr "$kind")}"
+    jstr_to about "$kind"
+    [ "$kind" = notice ] || emit notice "{\"event\":\"record_rejected\",\"about\":$about}"
     return 1
   fi
-  file="$RECORDS/$(day_of "$NOW").jsonl"
+  file="$RECORDS/$NOW_DAY.jsonl"
   if [ ! -e "$file" ]; then
     : >"$file"
     chmod 640 "$file"
@@ -454,20 +655,42 @@ emit() {
 # ---------------------------------------------------------------- collection
 
 std_user_home() {
-  local h
+  local h out re=$'(^|\n)NFSHomeDirectory: ([^\n]*)'
   [ -n "$C_STD_USER" ] || return 0
-  h="$(dscl . -read "/Users/$C_STD_USER" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: //p' | head -n 1)"
+  if [ -n "$STD_HOME_READ" ]; then
+    printf '%s' "$STD_HOME"
+    return 0
+  fi
+  out="$(dscl . -read "/Users/$C_STD_USER" NFSHomeDirectory 2>/dev/null)"
+  h=""
+  [[ $out =~ $re ]] && h="${BASH_REMATCH[2]}"
   printf '%s' "${h:-$MACSETUP_SYSROOT/Users/$C_STD_USER}"
+}
+# The user account's home and user ID, read once a round (read_std_user)
+# before the parts of the round that run in subshells.
+STD_HOME=""
+STD_HOME_READ=""
+STD_UID=""
+read_std_user() {
+  [ -n "$C_STD_USER" ] || return 0
+  STD_HOME="$(std_user_home)"
+  STD_HOME_READ=1
+  STD_UID="$(id -u "$C_STD_USER" 2>/dev/null)"
 }
 
 collect_raw() {
   ps -axo pid=,user=,%cpu=,rss=,comm= >"$W/ps.raw" 2>/dev/null || true
-  # Only the executable's path, which becomes its name below. Never the
-  # arguments or the environment.
-  awk 'BEGIN { OFS = "\t" }
+  # Only the executable's path, never the arguments or the environment. Its
+  # last part becomes the program's name below. The whole path stays in the
+  # round's work folder, where known_programs uses it to tell a listed
+  # program from one that only has its name; it is never recorded.
+  awk -v paths="$W/pspath" 'BEGIN { OFS = "\t" }
     { line = $0; sub(/^ *[0-9]+ +[^ ]+ +[0-9.]+ +[0-9]+ +/, "", line)
       n = split(line, a, "/"); name = a[n]; gsub(/\t/, " ", name)
-      if ($1 ~ /^[0-9]+$/ && name != "") print $1, $2, $3 + 0, $4 + 0, name }' "$W/ps.raw" >"$W/ps"
+      if ($1 ~ /^[0-9]+$/ && name != "") {
+        print $1, $2, $3 + 0, $4 + 0, name
+        if (line ~ /^\// && line !~ /\t/) print $1, line > paths
+      } }' "$W/ps.raw" >"$W/ps"
   nettop -P -L 1 -n -x -J bytes_in,bytes_out >"$W/nettop" 2>/dev/null || true
   lsof +c 0 -nP -i -F pcLPnT >"$W/lsof" 2>/dev/null || true
   # Network rows: what listens, and every connection with a remote end.
@@ -480,7 +703,7 @@ collect_raw() {
       if (rem == "") {
         lh = hostof(loc); lp = portof(loc)
         if (lp ~ /^[0-9]+$/ && ((proto == "TCP" && st == "LISTEN") || proto == "UDP"))
-          print name, user, proto, lp, (is_loop(lh) ? "loopback" : "external") > (W "/listen")
+          print name, user, proto, lp, (is_loop(lh) ? "loopback" : "external"), pid > (W "/listen")
       } else {
         rh = unbr(hostof(rem)); rp = portof(rem)
         if (!is_loop(rh)) print pid, name, user, rh, rp, st, in_ranges(rh) > (W "/conn")
@@ -495,31 +718,42 @@ collect_raw() {
     /^n/ { n = substr($0, 2); k = index(n, "->"); if (k) { loc = substr(n, 1, k - 1); rem = substr(n, k + 2) } else { loc = n; rem = "" }; next }
     /^TST=/ { st = substr($0, 5); next }
     END { flush() }' "$W/lsof"
-  touch "$W/listen" "$W/conn"
+  : >>"$W/listen"
+  : >>"$W/conn"
+  : >>"$W/pspath"
 }
 
 json_s1() {
-  local boot console
-  boot="$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/^{ sec = \([0-9]*\),.*/\1/p')"
+  local boot="" console out j re='^\{ sec = ([0-9]*),'
+  out="$(sysctl -n kern.boottime 2>/dev/null)"
+  [[ $out =~ $re ]] && boot="${BASH_REMATCH[1]}"
   console="$(stat -f %Su "$MACSETUP_SYSROOT/dev/console" 2>/dev/null || true)"
   [[ $console =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || console="(other)"
   CONSOLE_USER="$console"
-  printf '{"boot_time":%s,"console_user":%s}' "${boot:-0}" "$(jstr "$console")"
+  jstr_to j "$console"
+  printf '{"boot_time":%s,"console_user":%s}' "${boot:-0}" "$j"
 }
 
 json_s2() {
   local data_vol="$MACSETUP_SYSROOT/System/Volumes/Data"
   [ -d "$data_vol" ] || data_vol="$MACSETUP_SYSROOT/"
-  top -l 1 -n 0 >"$W/top" 2>/dev/null || true
+  # The CPU split over one second and the load average. (top -l 1 would
+  # also give them, but it reads every process of the machine for them,
+  # which cost more CPU than the rest of the round together.)
+  iostat -n 0 -C -U -c 2 -w 1 >"$W/iostat" 2>/dev/null || true
   vm_stat >"$W/vm" 2>/dev/null || true
   df -k "$data_vol" >"$W/df" 2>/dev/null || true
   ioreg -r -d 1 -c IOAccelerator >"$W/ioreg" 2>/dev/null || true
   netstat -ibn >"$W/netstat" 2>/dev/null || true
   awk -v memsize="$(sysctl -n hw.memsize 2>/dev/null)" -v W="$W" "$AWK_LIB"'
     BEGIN {
-      while ((getline l < (W "/top")) > 0) {
-        if (l ~ /^CPU usage:/) { split(l, a, " "); cu = a[3]; cs = a[5]; ci = a[7]; gsub(/%/, "", cu); gsub(/%/, "", cs); gsub(/%/, "", ci) }
-        if (l ~ /^Load Avg:/) { split(l, a, " "); la = a[3]; gsub(/,/, "", la) }
+      # The last sample: "us sy id 1m 5m 15m" ends the line. (The first one
+      # is the average since the start of the machine.)
+      while ((getline l < (W "/iostat")) > 0) {
+        m = split(l, a, " ")
+        if (m >= 6 && a[m - 5] ~ /^[0-9]+$/ && a[m - 4] ~ /^[0-9]+$/ && a[m - 3] ~ /^[0-9]+$/ && a[m - 2] ~ /^[0-9.]+$/) {
+          cu = a[m - 5]; cs = a[m - 4]; ci = a[m - 3]; la = a[m - 2]
+        }
       }
       pgsz = 16384
       while ((getline l < (W "/vm")) > 0) {
@@ -544,7 +778,8 @@ json_s2() {
 }
 
 json_s3() {
-  sort -t "$(printf '\t')" -k3,3nr "$W/ps" | head -n 10 >"$W/top10"
+  # The ten busiest: awk reads the first ten lines.
+  sort -t $'\t' -k3,3nr "$W/ps" >"$W/top10"
   awk -v W="$W" "$AWK_LIB"'
     BEGIN { FS = "\t"
       while ((getline l < (W "/nettop")) > 0) {
@@ -554,8 +789,8 @@ json_s3() {
         bin[pid] = a[2] + 0; bout[pid] = a[3] + 0
       }
       printf "["; sep = ""
-      while ((getline l < (W "/top10")) > 0) {
-        split(l, f, "\t")
+      while (nt < 10 && (getline l < (W "/top10")) > 0) {
+        nt++; split(l, f, "\t")
         printf "%s{\"name\":%s,\"user\":%s,\"cpu\":%s,\"rss_kb\":%s,\"bytes_in\":%s,\"bytes_out\":%s}", sep, jstr(f[5]), jstr(f[2]), jdec(f[3]), jint(f[4]), jint(bin[f[1]]), jint(bout[f[1]])
         sep = ","
       }
@@ -564,39 +799,209 @@ json_s3() {
 }
 
 json_s4() {
-  sort -u "$W/listen" | head -n 200 | awk "$AWK_LIB"'
+  # The first 200 of them.
+  cut -f 1-5 "$W/listen" | sort -u | awk "$AWK_LIB"'
     BEGIN { FS = "\t"; printf "["; sep = "" }
-    { printf "%s{\"name\":%s,\"user\":%s,\"proto\":%s,\"port\":%s,\"scope\":%s}", sep, jstr($1), jstr($2), jstr($3), jint($4), jstr($5); sep = "," }
+    NR <= 200 { printf "%s{\"name\":%s,\"user\":%s,\"proto\":%s,\"port\":%s,\"scope\":%s}", sep, jstr($1), jstr($2), jstr($3), jint($4), jstr($5); sep = "," }
     END { printf "]" }'
 }
 
-# Who signed the program a process runs: "apple", a 10-character developer
-# team, "unsigned", or "invalid". Only reads the signature.
+# The program file a process has mapped, as the system reports it: an
+# absolute path. The file itself is read at $MACSETUP_SYSROOT plus that path
+# (MACSETUP_SYSROOT is empty outside the tests).
+exe_of() {
+  local out re=$'(^|\n)n([^\n]*)'
+  out="$(lsof -p "$1" -a -d txt -Fn 2>/dev/null)"
+  [[ $out =~ $re ]] && printf '%s\n' "${BASH_REMATCH[2]}"
+}
+
+# The codesign requirement that only a developer team's signature meets.
+team_requirement() { printf 'anchor apple generic and certificate leaf[subject.OU] = "%s"' "$1"; }
+
+# signer_of EXE: who signed the program at that path: "apple", a
+# 10-character developer team, "unsigned", or "invalid". Only reads the
+# signature. An answer of "apple" or a team is remembered like a signature
+# that file_signed_by checked (as "who:EXE"), a failure never.
 signer_of() {
-  local exe="$1" team
-  [ -n "$exe" ] && [ -e "$exe" ] || { printf 'unsigned'; return; }
+  local exe="$MACSETUP_SYSROOT$1" team ident="" out re=$'(^|\n)TeamIdentifier=([^\n]*)' known nl=$'\n'
+  [ -n "$1" ] && [ -e "$exe" ] || { printf 'unsigned'; return; }
+  [ ! -f "$exe" ] || ident="$(file_ident "$exe")"
+  if [ -n "$ident" ]; then
+    known="${SIGNED_CACHE%%"	who:$1	$ident$nl"*}"
+    if [ "$known" != "$SIGNED_CACHE" ]; then
+      team="${known##*"$nl"}"
+      printf '%s\twho:%s\t%s\n' "$team" "$1" "$ident" >>"$W/signed"
+      printf '%s' "$team"
+      return
+    fi
+  fi
   if codesign -v -R='anchor apple' "$exe" >/dev/null 2>&1; then
+    [ -z "$ident" ] || printf 'apple\twho:%s\t%s\n' "$1" "$ident" >>"$W/signed"
     printf 'apple'
     return
   fi
-  team="$(codesign -dv "$exe" 2>&1 | sed -n 's/^TeamIdentifier=//p' | head -n 1)"
+  out="$(codesign -dv "$exe" 2>&1)"
+  team=""
+  [[ $out =~ $re ]] && team="${BASH_REMATCH[2]}"
   if ! [[ $team =~ ^[A-Z0-9]{10}$ ]]; then
     printf 'unsigned'
-  elif codesign -v -R="anchor apple generic and certificate leaf[subject.OU] = \"$team\"" "$exe" >/dev/null 2>&1; then
+  elif codesign -v -R="$(team_requirement "$team")" "$exe" >/dev/null 2>&1; then
+    [ -z "$ident" ] || printf '%s\twho:%s\t%s\n' "$team" "$1" "$ident" >>"$W/signed"
     printf '%s' "$team"
   else
     printf 'invalid'
   fi
 }
 
-exe_of() { lsof -p "$1" -a -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1; }
+# ------------------------------------------- which program a process is
+#
+# Two rules are about particular programs: the listening sockets of the
+# programs in LISTEN_ALLOW raise no alert, and uu_conns counts the
+# connections of the remote-desktop program. A process is taken for such a
+# program only when all of this holds:
+#   - the path it was started from (ps) and the program file it has mapped
+#     (lsof) are the same absolute path, and that is the listed path (for
+#     the remote-desktop program: a path inside its app folder);
+#   - the code signature of that file is valid and from the listed signer.
+# The name a process shows never counts. Whatever cannot be established (no
+# path, lsof or codesign missing or failing, a signature that does not
+# verify) means "not that program": the alert is raised, the connection is
+# not counted.
+
+# Signatures that passed are remembered, because codesign reads the whole
+# program (Claude Code's is some 400 MB): in the root-only state folder, by
+# the file's device, inode, size, modification time and status-change time
+# (of the file a link points to). The file is checked again as soon as any
+# of these differs, and once every day. A failure is never remembered. Only
+# what a round used is kept (save_signed).
+SIGNED_CACHE=$'\n'
+load_signed_cache() {
+  local line
+  SIGNED_CACHE=$'\n'
+  : >"$W/signed"
+  [ -r "$STATE/signed" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    SIGNED_CACHE="$SIGNED_CACHE$line"$'\n'
+  done <"$STATE/signed"
+}
+save_signed() {
+  sort -u "$W/signed" >"$STATE/signed.new" && mv "$STATE/signed.new" "$STATE/signed"
+}
+# file_ident FILE: the day and what identifies the file's contents, or
+# nothing when stat cannot read it.
+file_ident() {
+  local ident
+  ident="$(stat -L -f '%d:%i:%z:%m:%c' "$1" 2>/dev/null)"
+  [ -z "$ident" ] || printf '%s %s' "$NOW_DAY" "$ident"
+}
+
+# signed_file SIGNER FILE NAME: whether the code signature of FILE is valid
+# and from SIGNER ("apple", or a developer team); NAME is the file in the
+# state folder's list.
+signed_file() {
+  local signer="$1" file="$2" name="$3" req ident nl=$'\n'
+  [ -f "$file" ] || return 1
+  if [ "$signer" = apple ]; then
+    req='anchor apple'
+  elif [[ $signer =~ ^[A-Z0-9]{10}$ ]]; then
+    req="$(team_requirement "$signer")"
+  else
+    return 1
+  fi
+  ident="$(file_ident "$file")"
+  if [ -z "$ident" ] || [ "${SIGNED_CACHE#*"$nl$signer	$name	$ident$nl"}" = "$SIGNED_CACHE" ]; then
+    codesign -v -R="$req" "$file" >/dev/null 2>&1 || return 1
+  fi
+  [ -z "$ident" ] || printf '%s\t%s\t%s\n' "$signer" "$name" "$ident" >>"$W/signed"
+}
+
+# file_signed_by SIGNER PATH: the same for the program file at PATH, an
+# absolute path as the system reports it.
+file_signed_by() { signed_file "$1" "$MACSETUP_SYSROOT$2" "$2"; }
+
+# The processes that are a listed program, to $W/known: process ID, signer,
+# path, 1 if its listening sockets raise no alert, 1 if it is part of the
+# remote-desktop program. lsof is asked only about processes whose start
+# path already fits (a few at most), and codesign only when the file fits
+# too and is new or changed.
+known_programs() {
+  local pid signer path listen uu tab=$'\t'
+  : >"$W/known"
+  awk -v std_user="$C_STD_USER" -v allow="$C_LISTEN_ALLOW" -v app="$UU_APP" -v team="$UU_TEAM" -v W="$W" '
+    BEGIN { FS = OFS = "\t"
+      n = split(allow, A, " ")
+      for (i = 1; i <= n; i++) { p = index(A[i], ":"); lsig[i] = substr(A[i], 1, p - 1); lpath[i] = substr(A[i], p + 1) }
+      while ((getline l < (W "/pspath")) > 0) { split(l, f, "\t"); path[f[1]] = f[2] }
+      # Processes of the user account that accept connections from outside.
+      while ((getline l < (W "/listen")) > 0) {
+        split(l, f, "\t"); if (f[2] != std_user || f[5] != "external" || !(f[6] in path)) continue
+        for (i = 1; i <= n; i++) if (lpath[i] == path[f[6]]) L[f[6] OFS lsig[i] OFS lpath[i]] = 1
+      }
+      # Processes with an established connection, started inside the app.
+      while ((getline l < (W "/conn")) > 0) {
+        split(l, f, "\t"); if (f[6] != "ESTABLISHED" || !(f[1] in path)) continue
+        if (index(path[f[1]], app "/") == 1) U[f[1] OFS team OFS path[f[1]]] = 1
+      }
+      for (k in L) print k, 1, ((k in U) ? 1 : 0)
+      for (k in U) if (!(k in L)) print k, 0, 1
+    }' |
+    while IFS="$tab" read -r pid signer path listen uu; do
+      [ "$(exe_of "$pid")" = "$path" ] || continue
+      file_signed_by "$signer" "$path" || continue
+      printf '%s\t%s\t%s\t%s\t%s\n' "$pid" "$signer" "$path" "$listen" "$uu" >>"$W/known"
+    done
+  own_tailscale
+}
+
+# The processes that are the Tailscale of the system configuration, to
+# $W/ts_own, one process ID per line: by the program file the system reports
+# for the process, which must be in the bin folder of the running system's
+# Tailscale package (in the Nix store, owned by root), never by name alone.
+# The package's tailscaled is a wrapper script that runs the program
+# .tailscaled-wrapped next to it, and tailscale is a link to that script, so
+# the file a running process has mapped is .tailscaled-wrapped, not the file
+# the system's link points to. Every file in that folder is Tailscale's own.
+# That is the service, run as root, and its command, run by anyone: the
+# command only asks the service, and the service lets no account but root
+# and the administrators change its settings. A tailscaled of the user
+# account's own, or a Tailscale from anywhere else (another package in the
+# store included), is still on the name list. The Nix build carries no
+# developer signature, so the file's place is what identifies it.
+#
+# A process can end between the process list and the look at its program
+# file a second or two later: a tailscale command that someone (verify.sh,
+# an operator) ran and that finished, or the service restarting. Nothing is
+# left to judge then, so it goes to $W/ts_gone and raises nothing this
+# round; whatever is still running is judged as above.
+own_tailscale() {
+  local dir root pid user name exe tab=$'\t'
+  : >"$W/ts_own"
+  : >"$W/ts_gone"
+  dir="$(realpath "$CURRENT_SYSTEM/sw/bin/tailscaled" 2>/dev/null)" || return 0
+  dir="${dir%/*}"
+  if [ -n "$MACSETUP_SYSROOT" ]; then
+    root="$(realpath "$MACSETUP_SYSROOT" 2>/dev/null)" || return 0
+    dir="${dir#"$root"}"
+  fi
+  [[ $dir =~ ^/nix/store/[^/]+/bin$ ]] || return 0
+  awk -F '\t' '$5 == "tailscaled" || $5 == "tailscale" { print $1 "\t" $2 "\t" $5 }' "$W/ps" |
+    while IFS="$tab" read -r pid user name; do
+      [ "$user" = root ] || [ "$name" = tailscale ] || continue
+      exe="$(exe_of "$pid")"
+      if [ -n "$exe" ]; then
+        [ "${exe%/*}" != "$dir" ] || printf '%s\n' "$pid" >>"$W/ts_own"
+      elif [ -z "$(ps -p "$pid" -o pid= 2>/dev/null)" ]; then
+        printf '%s\n' "$pid" >>"$W/ts_gone"
+      fi
+    done
+}
 
 json_s5() {
   local key pid signer allowed
   # One process per program that talks to the API ranges, for its signature.
   awk 'BEGIN { FS = OFS = "\t" } $7 == 1 && !seen[$2 SUBSEP $3]++ { print $2 "|" $3, $1 }' "$W/conn" >"$W/api_pids"
   : >"$W/signers"
-  while IFS="$(printf '\t')" read -r key pid; do
+  while IFS=$'\t' read -r key pid; do
     signer="$(signer_of "$(exe_of "$pid")")"
     allowed=0
     case " $C_ALLOW_SIGNERS " in *" $signer "*) allowed=1 ;; esac
@@ -631,18 +1036,19 @@ json_s5() {
       }
       printf "]"
     }'
-  touch "$W/api_unlisted" "$W/burst"
+  : >>"$W/api_unlisted"
+  : >>"$W/burst"
 }
 
-# Names in one directory, as a JSON array of strings. Names only, never
-# what the files contain.
+# Names in one directory, as a JSON array of strings (at most 200). Names
+# only, never what the files contain.
 json_names() {
-  local dir="$1"
-  local f
+  local dir="$1" f list="" arr
   for f in "$dir"/* "$dir"/.[!.]*; do
-    [ -e "$f" ] && printf '%s\n' "${f##*/}"
-  done | head -n 200 | awk "$AWK_LIB"'
-    BEGIN { printf "["; sep = "" } { printf "%s%s", sep, jstr($0); sep = "," } END { printf "]" }'
+    [ -e "$f" ] && list="$list${f##*/}"$'\n'
+  done
+  json_lines_to arr "$list" 200
+  printf '%s' "$arr"
 }
 
 # Login and background items as macOS lists them: name, developer team,
@@ -666,8 +1072,7 @@ btm_json() {
 }
 
 json_s6() {
-  local home
-  home="$(std_user_home)"
+  local home="$STD_HOME"
   sfltool dumpbtm >"$W/btm" 2>/dev/null || true
   printf '{"user_agents":%s,"system_agents":%s,"system_daemons":%s,"btm":%s}' \
     "$(if [ -n "$home" ]; then json_names "$home/Library/LaunchAgents"; else printf '[]'; fi)" \
@@ -676,18 +1081,43 @@ json_s6() {
     "$(btm_json)"
 }
 
+# macOS's version and build (27.2.1 and 26B131), read from its own file
+# without starting a program, or "unknown". A standard account can start a
+# macOS update, a major one included, with its own password (F-13), so a
+# change is compared from round to round like the rest of S7.
+os_version_to() {
+  local content="" re_v='<key>ProductVersion</key>[[:space:]]*<string>([0-9][0-9.]{0,15})</string>' \
+    re_b='<key>ProductBuildVersion</key>[[:space:]]*<string>([0-9A-Za-z]{1,16})</string>'
+  printf -v "$1" unknown
+  printf -v "$2" unknown
+  [ -r "$SYSTEM_VERSION_PLIST" ] || return 0
+  IFS= read -r -d '' content <"$SYSTEM_VERSION_PLIST" || true
+  [[ $content =~ $re_v ]] && printf -v "$1" '%s' "${BASH_REMATCH[1]}"
+  [[ $content =~ $re_b ]] && printf -v "$2" '%s' "${BASH_REMATCH[1]}"
+  return 0
+}
+
 # The components we installed and the system settings. Sets COMP_FAILED
 # (check names) and writes the facts compared from run to run to $W/s7sig.
 json_s7() {
-  local home uu_daemon=0 uu_agent="" claude="" present=0 signed=0 apps="" sep="" app name ap as \
-    system sysext mdm dep proxy failed="" uid old_ifs
-  home="$(std_user_home)"
-  launchctl print system/com.netease.uuremote.daemon >/dev/null 2>&1 && uu_daemon=1
+  local home="$STD_HOME" uu_daemon=0 uu_agent="" claude="" present=0 signed=0 apps="" sep="" app name ap as \
+    system sysext mdm dep proxy failed="" old_ifs line j b1 b2 rest w os_v os_b j_v j_b
+  svc_loaded system/com.netease.uuremote.daemon && uu_daemon=1
   [ "$uu_daemon" = 1 ] || failed="$failed uu_daemon"
+  # Tailscale and Remote Login, when the running system installs them.
+  if [ -e "$CURRENT_SYSTEM/Library/LaunchDaemons/$TS_LABEL.plist" ]; then
+    svc_loaded "system/$TS_LABEL" || failed="$failed tailscaled"
+  fi
+  if [ -e "$CURRENT_SYSTEM/etc/ssh/sshd_config.d/050-macsetup.conf" ]; then
+    svc_loaded "system/$SSHD_LABEL" || failed="$failed remote_login"
+  fi
+  # Screen Sharing, when the running system turns it on.
+  if [ -e "$CURRENT_SYSTEM/etc/macsetup/ops" ]; then
+    svc_loaded "system/$SS_LABEL" || failed="$failed screensharing"
+  fi
   if [ -n "$C_STD_USER" ] && [ "$CONSOLE_USER" = "$C_STD_USER" ]; then
-    uid="$(id -u "$C_STD_USER" 2>/dev/null)"
     uu_agent=0
-    launchctl print "gui/$uid/com.netease.uuremote.agent" >/dev/null 2>&1 && uu_agent=1
+    svc_loaded "gui/$STD_UID/com.netease.uuremote.agent" && uu_agent=1
     [ "$uu_agent" = 1 ] || failed="$failed uu_agent"
   fi
   if [ -n "$home" ]; then
@@ -695,9 +1125,22 @@ json_s7() {
     # Present and signed by Anthropic. It is never run as root.
     if [ -e "$claude" ]; then
       present=1
-      codesign -v -R="anchor apple generic and certificate leaf[subject.OU] = \"$CLAUDE_TEAM\"" "$claude" >/dev/null 2>&1 && signed=1
+      if [ -f "$claude" ]; then
+        signed_file "$CLAUDE_TEAM" "$claude" "$claude" && signed=1
+      else
+        codesign -v -R="$(team_requirement "$CLAUDE_TEAM")" "$claude" >/dev/null 2>&1 && signed=1
+      fi
     fi
-    [ "$present" = 1 ] && [ "$signed" = 1 ] || failed="$failed claude"
+    # Claude Code is installed by the user account's own part, which can
+    # only run after that account's first login, hours after the monitor
+    # started. Until it has been seen present and signed once, its absence
+    # is "not installed yet", not a failure; after that, losing it is. One
+    # that is there but not signed by Anthropic is a failure at any time.
+    if [ "$present" = 1 ] && [ "$signed" = 1 ]; then
+      [ -e "$STATE/claude_seen" ] || : >"$STATE/claude_seen" 2>/dev/null || true
+    elif [ "$present" = 1 ] || [ -e "$STATE/claude_seen" ]; then
+      failed="$failed claude"
+    fi
   fi
   old_ifs="$IFS"
   IFS=:
@@ -711,11 +1154,16 @@ json_s7() {
       codesign -v "$MACSETUP_SYSROOT$app" >/dev/null 2>&1 && as=1
     fi
     [ "$ap" = 1 ] && [ "$as" = 1 ] || failed="$failed app:$name"
-    apps="$apps$sep{\"name\":$(jstr "$name"),\"present\":$(jbool "$ap"),\"signed\":$(jbool "$as")}"
+    jstr_to j "$name"
+    jbool_to b1 "$ap"
+    jbool_to b2 "$as"
+    apps="$apps$sep{\"name\":$j,\"present\":$b1,\"signed\":$b2}"
     sep=","
   done
   IFS="$old_ifs"
-  system="$(cd -P "$CURRENT_SYSTEM" 2>/dev/null && basename "$(pwd -P)")"
+  # The name of the running system's folder in the Nix store.
+  system="$(cd -P "$CURRENT_SYSTEM" 2>/dev/null && pwd -P)"
+  [ -z "$system" ] || [ "$system" = / ] || system="${system##*/}"
   systemextensionsctl list >"$W/sysext" 2>/dev/null || true
   sysext="$(awk -F '\t' "$AWK_LIB"'
     BEGIN { printf "["; sep = "" }
@@ -727,43 +1175,277 @@ json_s7() {
   profiles status -type enrollment >"$W/profiles" 2>/dev/null || true
   mdm=0
   dep=0
-  grep -q '^MDM enrollment: Yes' "$W/profiles" && mdm=1
-  grep -q '^Enrolled via DEP: Yes' "$W/profiles" && dep=1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      'MDM enrollment: Yes'*) mdm=1 ;;
+      'Enrolled via DEP: Yes'*) dep=1 ;;
+    esac
+  done <"$W/profiles"
   scutil --proxy >"$W/proxy" 2>/dev/null || true
   proxy="$(awk '
     $1 == "HTTPEnable" { h = ($3 == 1) } $1 == "HTTPSEnable" { s = ($3 == 1) } $1 == "SOCKSEnable" { k = ($3 == 1) }
     $1 == "ProxyAutoConfigEnable" { p = ($3 == 1) } $1 == "ProxyAutoDiscoveryEnable" { a = ($3 == 1) }
     function b(x) { return x ? "true" : "false" }
     END { printf "{\"http\":%s,\"https\":%s,\"socks\":%s,\"pac\":%s,\"auto\":%s}", b(h), b(s), b(k), b(p), b(a) }' "$W/proxy")"
+  os_version_to os_v os_b
   COMP_FAILED="${failed# }"
   {
     printf 'system=%s\n' "$system"
     printf 'sysext=%s\n' "$(sort "$W/sysext.sig" 2>/dev/null | tr '\n' ';')"
     printf 'mdm=%s%s\n' "$mdm" "$dep"
     printf 'proxy=%s\n' "$proxy"
+    # Only a version that could be read is compared.
+    [ "$os_v" = unknown ] || [ "$os_b" = unknown ] || printf 'os=%s %s\n' "$os_v" "$os_b"
   } >"$W/s7sig"
-  printf '{"uu_daemon":%s,' "$(jbool "$uu_daemon")"
-  [ -z "$uu_agent" ] || printf '"uu_agent":%s,' "$(jbool "$uu_agent")"
-  [ -z "$claude" ] || printf '"claude_present":%s,"claude_signed":%s,' "$(jbool "$present")" "$(jbool "$signed")"
-  printf '"apps":[%s],"system":%s,"sysext":%s,"mdm_enrolled":%s,"dep_enrolled":%s,"proxy":%s,"failed":%s}' \
-    "$apps" "$(jstr "$system")" "$sysext" "$(jbool "$mdm")" "$(jbool "$dep")" "$proxy" \
-    "$(printf '%s' "$COMP_FAILED" | tr ' ' '\n' | awk "$AWK_LIB"'BEGIN { printf "["; sep = "" } NF { printf "%s%s", sep, jstr($0); sep = "," } END { printf "]" }')"
+  jbool_to b1 "$uu_daemon"
+  printf '{"uu_daemon":%s,' "$b1"
+  if [ -n "$uu_agent" ]; then
+    jbool_to b1 "$uu_agent"
+    printf '"uu_agent":%s,' "$b1"
+  fi
+  if [ -n "$claude" ]; then
+    jbool_to b1 "$present"
+    jbool_to b2 "$signed"
+    printf '"claude_present":%s,"claude_signed":%s,' "$b1" "$b2"
+  fi
+  # The failed checks, one JSON string per word.
+  failed=""
+  sep=""
+  rest="$COMP_FAILED"
+  while [ -n "$rest" ]; do
+    w="${rest%% *}"
+    case "$rest" in *" "*) rest="${rest#* }" ;; *) rest="" ;; esac
+    [ -n "$w" ] || continue
+    jstr_to j "$w"
+    failed="$failed$sep$j"
+    sep=","
+  done
+  jstr_to j "$system"
+  jstr_to j_v "$os_v"
+  jstr_to j_b "$os_b"
+  jbool_to b1 "$mdm"
+  jbool_to b2 "$dep"
+  printf '"apps":[%s],"system":%s,"os_version":%s,"os_build":%s,"sysext":%s,"mdm_enrolled":%s,"dep_enrolled":%s,"proxy":%s,"failed":[%s]}' \
+    "$apps" "$j" "$j_v" "$j_b" "$sysext" "$b1" "$b2" "$proxy" "$failed"
+}
+
+
+# ------------------------------------------------- S10 reachability and use
+#
+# Whether the machine could be reached and whether the user account was in
+# use, as states, counts and durations only: never a name or path inside
+# the user's home, a command line, a window, a screen, a keystroke or a
+# peer address. Anything that cannot be read is "unknown"; it never stops
+# the round.
+
+# svc_state TARGET: the state of one launchd service: running, stopped
+# (loaded, no process), not_loaded, or unknown. launchctl is asked once a
+# round per service; S7 and S10 share the answer.
+svc_state() {
+  local target="$1" out rc state f re=$'(^|\n)[ \t\r\v\f]*state = running(\n|$)'
+  f="$W/svc.${target//\//_}"
+  if [ -s "$f" ]; then
+    read -r state <"$f"
+    printf '%s' "$state"
+    return
+  fi
+  out="$(launchctl print "$target" 2>&1)"
+  rc=$?
+  case "$rc" in
+    0) if [[ $out =~ $re ]]; then state=running; else state=stopped; fi ;;
+    126 | 127) state=unknown ;;
+    *) state=not_loaded ;;
+  esac
+  printf '%s\n' "$state" >"$f"
+  printf '%s' "$state"
+}
+# svc_loaded TARGET: whether launchctl knows the service (its print
+# succeeds).
+svc_loaded() {
+  case "$(svc_state "$1")" in running | stopped) return 0 ;; *) return 1 ;; esac
+}
+
+# Whether a network route out exists: up, down, or unknown.
+net_state() {
+  local out rc re=$'(^|\n)[ \t\r\v\f]*interface: '
+  out="$(route -n get default 2>&1)"
+  rc=$?
+  if [ "$rc" = 0 ] && [[ $out =~ $re ]]; then
+    printf 'up'
+  elif [ "$rc" = 126 ] || [ "$rc" = 127 ]; then
+    printf 'unknown'
+  else
+    case "$out" in
+      *'not in table'*) printf 'down' ;;
+      *) printf 'unknown' ;;
+    esac
+  fi
+}
+
+# Seconds since the last keyboard, mouse or trackpad input on this Mac
+# (local, or sent by a remote-control program). One number from the HID
+# system; never which keys or where.
+hid_idle_seconds() {
+  local ns
+  ns="$(ioreg -c IOHIDSystem -d 4 2>/dev/null | sed -n 's/.*"HIDIdleTime" = \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+  if [[ $ns =~ ^[0-9]+$ ]]; then
+    printf '%s' $((ns / 1000000000))
+  else
+    printf '"unknown"'
+  fi
+}
+
+# Tailscale's state word (Running, NeedsLogin, Stopped, ...), read from its
+# status without the other devices, into TS_STATE: only that word is kept,
+# never a name or an address. not_installed when the running system has no
+# Tailscale. TS_IN_OPS is 1 when the network it is in is the operators'
+# (OPS_NETWORK, by its DNS name), else 0; the name is only compared, never
+# kept. Run once a round, in the round's own shell.
+TS_STATE="unknown"
+TS_IN_OPS=0
+ts_read() {
+  local out re=$'(^|\n)[ \t\r\v\f]*"BackendState":[ \t\r\v\f]*"([A-Za-z]*)"' \
+    re_net=$'(^|\n)[ \t\r\v\f]*"MagicDNSSuffix":[ \t\r\v\f]*"([A-Za-z0-9.-]*)"'
+  TS_STATE="unknown"
+  TS_IN_OPS=0
+  [ -x "$TS_CLI" ] || { TS_STATE="not_installed"; return; }
+  out="$("$TS_CLI" status --json --peers=false 2>/dev/null)"
+  [[ $out =~ $re ]] && [ -n "${BASH_REMATCH[2]}" ] && TS_STATE="${BASH_REMATCH[2]}"
+  if [ -n "$C_OPS_NETWORK" ] && [[ $out =~ $re_net ]] && [ "${BASH_REMATCH[2]}" = "$C_OPS_NETWORK" ]; then
+    TS_IN_OPS=1
+  fi
+}
+
+# The remote-desktop program in the maintenance administrator's desktop
+# (the account named by the running system's /etc/macsetup/ops), by the path
+# of the program files (ps.raw). The program itself (UURemote) and its
+# server (UURemoteServer) there take the Mac's remote control away from the
+# user account until the Mac restarts; logging out is not enough (F-19). Its
+# background agent alone (UURemoteService) does not. UU_OPS: app, agent,
+# none or unknown; UU_OPS_N: how many of the first kind. state/uu_ops_boot
+# keeps the start time of the Mac (S1) in which the first kind was last
+# seen there, until the Mac has started again. Run once a round, in the
+# round's own shell, with S1's start time.
+UU_OPS="unknown"
+UU_OPS_N=0
+OPS_USER=""
+uu_ops_read() {
+  local boot="$1" ops="" seen="" out
+  UU_OPS="unknown"
+  UU_OPS_N=0
+  OPS_USER=""
+  [ -r "$CURRENT_SYSTEM/etc/macsetup/ops" ] && read -r ops <"$CURRENT_SYSTEM/etc/macsetup/ops" || true
+  [[ $ops =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || return 0
+  OPS_USER="$ops"
+  [ -s "$W/ps.raw" ] || return 0
+  out="$(awk -v u="$ops" -v app="$UU_APP/Contents/" '
+    { line = $0; sub(/^ *[0-9]+ +/, "", line); split(line, f, " "); if (f[1] != u) next
+      p = line; sub(/^[^ ]+ +[0-9.]+ +[0-9]+ +/, "", p)
+      if (p == app "MacOS/UURemote" || p == app "Helpers/UURemoteServer") n++
+      else if (p == app "MacOS/UURemoteService") a++ }
+    END { print (n ? "app" : (a ? "agent" : "none")), n + 0 }' "$W/ps.raw")"
+  UU_OPS="${out% *}"
+  UU_OPS_N="${out#* }"
+  [ -r "$STATE/uu_ops_boot" ] && read -r seen <"$STATE/uu_ops_boot" || true
+  if [ "$UU_OPS" = app ] && [ "${boot:-0}" != 0 ]; then
+    [ "$seen" = "$boot" ] || printf '%s\n' "$boot" >"$STATE/uu_ops_boot"
+  elif [ -n "$seen" ] && [ "${boot:-0}" != 0 ] && [ "$seen" != "$boot" ]; then
+    rm -f "$STATE/uu_ops_boot"
+  fi
+}
+
+# Screen Sharing: on (its service is loaded), off, or unknown.
+ss_state() {
+  case "$(svc_state "system/$SS_LABEL")" in
+    running | stopped) printf 'on' ;;
+    not_loaded) printf 'off' ;;
+    *) printf 'unknown' ;;
+  esac
+}
+
+json_s10() {
+  local net daemon agent uid out conns="\"unknown\"" session="unknown" procs="\"unknown\"" cpu="\"unknown\"" claude="unknown" idle ts_daemon ss
+  net="$(net_state)"
+  ts_daemon="$(svc_state "system/$TS_LABEL")"
+  ss="$(ss_state)"
+  daemon="$(svc_state system/com.netease.uuremote.daemon)"
+  agent="unknown"
+  if [ -s "$W/ps" ] && [ -n "$C_STD_USER" ]; then
+    # The account's processes and their CPU (ps), and Claude Code: its
+    # program, by where it is installed or by its name (ps.raw). Nothing
+    # else of the command is read.
+    out="$(awk -F '\t' -v u="$C_STD_USER" -v raw="$W/ps.raw" '$2 == u { n++; c += $3 }
+      END {
+        while ((getline l < raw) > 0) {
+          line = l; sub(/^ *[0-9]+ +/, "", line); split(line, f, " "); if (f[1] != u) continue
+          p = line; sub(/^[^ ]+ +[0-9.]+ +[0-9]+ +/, "", p); m = split(p, a, "/")
+          if (a[m] == "claude" || p ~ /\/\.local\/share\/claude\/versions\//) { found = 1; break }
+        }
+        printf "%s %.1f %s\n", n + 0, c + 0, (found ? "yes" : "no")
+      }' "$W/ps")"
+    procs="${out%% *}"
+    out="${out#* }"
+    cpu="${out%% *}"
+    claude="${out#* }"
+    if [ "$CONSOLE_USER" = "$C_STD_USER" ]; then
+      session=console
+    elif [ "$procs" -gt 0 ]; then
+      session=background
+    else
+      session=none
+    fi
+  fi
+  if [ -n "$C_STD_USER" ]; then
+    uid="$STD_UID"
+    if [ "$session" = none ]; then
+      agent=no_session
+    elif [[ $uid =~ ^[0-9]+$ ]]; then
+      agent="$(svc_state "gui/$uid/com.netease.uuremote.agent")"
+    fi
+  fi
+  # Established connections to other machines held by the remote-desktop
+  # program: by every process whose own file is inside its app folder and
+  # signed by its developer (known_programs), whichever of its processes
+  # that is. How many, never to where.
+  if command -v lsof >/dev/null 2>&1 && command -v codesign >/dev/null 2>&1; then
+    conns="$(awk -F '\t' -v W="$W" 'BEGIN { while ((getline l < (W "/known")) > 0) { split(l, f, "\t"); if (f[5] == 1) want[f[1]] = 1 } }
+      ($1 in want) && $6 == "ESTABLISHED" { n++ } END { print n + 0 }' "$W/conn")"
+  fi
+  idle="$(hid_idle_seconds)"
+  printf '{"net":"%s","uu_daemon":"%s","uu_agent":"%s","uu_conns":%s,"user_session":"%s","hid_idle_s":%s,"user_procs":%s,"user_cpu":%s,"claude_running":"%s","ts_daemon":"%s","ts_state":"%s","ss_state":"%s","uu_ops":"%s"}' \
+    "$net" "$daemon" "$agent" "$conns" "$session" "$idle" "$procs" "$cpu" "$claude" "$ts_daemon" "$TS_STATE" "$ss" "$UU_OPS"
 }
 
 routine() {
-  local s1 s2 s3 s4 s5 s6 s7
+  local s1 s2 s3 s4 s5 s6 s7 s10 boot up=false re_console='"console_user":"([^"]*)"' re_failed='"failed":\[(.*)\]}$'
+  read_std_user
+  load_signed_cache
   collect_raw
+  known_programs
   s1="$(json_s1)"
-  CONSOLE_USER="$(printf '%s' "$s1" | sed -n 's/.*"console_user":"\([^"]*\)".*/\1/p')"
+  CONSOLE_USER=""
+  [[ $s1 =~ $re_console ]] && CONSOLE_USER="${BASH_REMATCH[1]}"
   s2="$(json_s2)"
   s3="$(json_s3)"
   s4="$(json_s4)"
   s5="$(json_s5)"
   s6="$(json_s6)"
   s7="$(json_s7)"
-  # json_s7 ran in a subshell; what it found is in its signature file.
-  COMP_FAILED="$(sed -n 's/.*"failed":\[\(.*\)\]}$/\1/p' <<<"$s7" | tr -d '"' | tr ',' ' ')"
-  emit routine "{\"s1\":$s1,\"s2\":$s2,\"s3\":$s3,\"s4\":$s4,\"s5\":$s5,\"s6\":$s6,\"s7\":$s7,\"upload_configured\":$(upload_configured && printf true || printf false)}"
+  # Only the signatures this round used are remembered.
+  save_signed
+  # json_s7 ran in a subshell; its failed checks are in what it printed.
+  COMP_FAILED=""
+  if [[ $s7 =~ $re_failed ]]; then
+    COMP_FAILED="${BASH_REMATCH[1]//\"/}"
+    COMP_FAILED="${COMP_FAILED//,/ }"
+  fi
+  ts_read
+  boot=0
+  [[ $s1 =~ \"boot_time\":([0-9]+) ]] && boot="${BASH_REMATCH[1]}"
+  uu_ops_read "$boot"
+  s10="$(json_s10)"
+  ! upload_configured || up=true
+  emit routine "{\"s1\":$s1,\"s2\":$s2,\"s3\":$s3,\"s4\":$s4,\"s5\":$s5,\"s6\":$s6,\"s7\":$s7,\"s10\":$s10,\"upload_configured\":$up}"
 }
 
 # -------------------------------------------------------------------- alerts
@@ -773,37 +1455,125 @@ routine() {
 conditions() {
   local gpu c
   {
-    awk -v limit="$CPU_LIMIT" -v need="$CPU_SECONDS" -v exempt=" $C_CPU_EXEMPT " -v lists="$C_NAME_LIST" '
+    awk -v limit="$CPU_LIMIT" -v need="$CPU_SECONDS" -v exempt=" $C_CPU_EXEMPT " -v lists="$C_NAME_LIST" -v W="$W" '
       BEGIN { FS = OFS = "\t"; n = split(lists, L, " ")
+        # The Tailscale of the system configuration, and Tailscale processes
+        # that ended before they could be looked at (own_tailscale).
+        while ((getline l < (W "/ts_own")) > 0) own[l] = 1
+        while ((getline l < (W "/ts_gone")) > 0) own[l] = 1
         for (i = 1; i <= n; i++) { p = index(L[i], ":"); cat = substr(L[i], 1, p - 1); m = split(substr(L[i], p + 1), N, ",")
           for (j = 1; j <= m; j++) if (N[j] != "") listed[tolower(N[j])] = cat } }
       { k = $5 "|" $2
         if ($3 > limit && index(exempt, " " $5 " ") == 0 && $3 > hot[k]) { hot[k] = $3; hn[k] = $5; hu[k] = $2 }
-        if ((tolower($5) in listed) && !seen[k]++) {
+        if ((tolower($5) in listed) && !($1 in own) && !seen[k]++) {
           cat = listed[tolower($5)]
           print "list|" cat "|" k, 0, "name_list", (cat == "miner" ? "F" : "H"), $5, $2, "", cat, ""
         } }
       END { for (k in hot) print "cpu|" k, need, "cpu_sustained", "F", hn[k], hu[k], int(hot[k]), "", "" }' "$W/ps"
-    awk -v std_user="$C_STD_USER" 'BEGIN { FS = OFS = "\t" }
-      $2 == std_user && $5 == "external" { k = $1 "|" $2; n[k]++; nm[k] = $1; us[k] = $2 }
+    # Listening sockets of the listed programs (known_programs) raise nothing.
+    awk -v std_user="$C_STD_USER" -v W="$W" 'BEGIN { FS = OFS = "\t"
+        while ((getline l < (W "/known")) > 0) { split(l, f, "\t"); if (f[4] == 1) listed[f[1]] = 1 } }
+      $2 == std_user && $5 == "external" && !($6 in listed) { k = $1 "|" $2; n[k]++; nm[k] = $1; us[k] = $2 }
       END { for (k in n) print "listen|" k, 0, "external_listen", "H", nm[k], us[k], n[k], "", "" }' "$W/listen"
     awk -v need="$API_SECONDS" 'BEGIN { FS = OFS = "\t" }
       { split($1, a, "|"); print "api|" $1, need, "api_direct", "C", a[1], a[2], $2, "", "" }' "$W/api_unlisted"
     awk 'BEGIN { FS = OFS = "\t" }
       { split($1, a, "|"); print "burst|" $1, 0, "connection_burst", "A2", a[1], a[2], $2, "", "" }' "$W/burst"
-    gpu="$(cat "$W/gpu" 2>/dev/null)"
+    gpu=""
+    [ ! -r "$W/gpu" ] || read -r gpu <"$W/gpu"
     [ "${gpu:-0}" -le "$GPU_LIMIT" ] || printf 'gpu\t%s\tgpu_sustained\tF\t\t\t%s\t\t\n' "$CPU_SECONDS" "$gpu"
+    tailscale_settings
+    tailscale_down
+    screensharing_failures
+    uu_in_ops_desktop
+    setup_assistant
     for c in $COMP_FAILED; do
       printf 'comp|%s\t0\tcomponent_failed\tG\t\t\t\t\t%s\n' "$c" "$c"
     done
   } >"$W/cond"
 }
 
+# Tailscale settings that must stay off, from `tailscale debug prefs`, which
+# prints the settings without any key; only the names below are kept, never
+# a value. The user account cannot change them; root or an administrator
+# can. run_ssh: Tailscale's own SSH server. advertise_routes: this Mac
+# offered as an exit node or subnet router. advertise_services: a service
+# published from this Mac. accept_routes: routes taken
+# from the Tailscale network. use_exit_node: this Mac's traffic sent through
+# another device. operator: an account allowed to change the settings.
+# lib/remote-access.sh (ts_risky_settings) reads them the same way.
+tailscale_settings() {
+  local v
+  [ -x "$TS_CLI" ] || return 0
+  "$TS_CLI" debug prefs 2>/dev/null | awk '
+    /^[[:space:]]*"RunSSH": true/ { print "run_ssh" }
+    /^[[:space:]]*"RouteAll": true/ { print "accept_routes" }
+    /^[[:space:]]*"(ExitNodeI[DP]|AutoExitNode)": "[^"]/ { exit_node = 1 }
+    /^[[:space:]]*"OperatorUser": "[^"]/ { print "operator" }
+    /^[[:space:]]*"AdvertiseRoutes": \[/ { list = "advertise_routes" }
+    /^[[:space:]]*"AdvertiseServices": \[/ { list = "advertise_services" }
+    list != "" && /"[^"]*"[^:]*$|\[[[:space:]]*"/ { on[list] = 1 }
+    list != "" && /\]/ { list = "" }
+    END { for (l in on) print l; if (exit_node) print "use_exit_node" }' |
+    while IFS= read -r v; do
+      printf 'ts|%s\t0\ttailscale_setting\tH\t\t\t\t\t%s\n' "$v" "$v"
+    done
+}
+
+# Once the operators' network is configured, the Mac must stay in it:
+# Tailscale not Running (its service not loaded, logged out, stopped), or
+# Running in another network, for 15 minutes. check says which, never the
+# network.
+tailscale_down() {
+  [ -n "$C_OPS_NETWORK" ] && [ -e "$CURRENT_SYSTEM/Library/LaunchDaemons/$TS_LABEL.plist" ] || return 0
+  if [ "$TS_STATE" != Running ]; then
+    printf 'tsdown|not_running\t%s\ttailscale_down\tH\t\t\t\t\tnot_running\n' "$TS_DOWN_SECONDS"
+  elif [ "$TS_IN_OPS" != 1 ]; then
+    printf 'tsdown|other_network\t%s\ttailscale_down\tH\t\t\t\t\tother_network\n' "$TS_DOWN_SECONDS"
+  fi
+}
+
+# Failed Screen Sharing logins in the last hourly round (hourly_events
+# writes them per account to state/ss_failed): SS_FAIL_LIMIT or more for
+# one account. The account and the count, nothing else.
+screensharing_failures() {
+  [ -r "$STATE/ss_failed" ] || return 0
+  awk -v limit="$SS_FAIL_LIMIT" 'BEGIN { FS = OFS = "\t" }
+    $2 ~ /^[0-9]+$/ && $2 >= limit { print "ssfail|" $1, 0, "screensharing_failed_logins", "H", "", $1, $2, "", "" }' "$STATE/ss_failed"
+}
+
+# The remote-desktop program itself in the maintenance administrator's
+# desktop (uu_ops_read): uu_in_ops_desktop while it runs there, then
+# uu_restart_needed until the Mac has started again. Its background agent
+# alone raises nothing. The account and the number of processes, nothing
+# else.
+uu_in_ops_desktop() {
+  [ "$UU_OPS" != unknown ] || return 0
+  if [ "$UU_OPS" = app ]; then
+    printf 'uuops|desktop\t0\tuu_in_ops_desktop\tG\tUURemote\t%s\t%s\t\t\n' "$OPS_USER" "$UU_OPS_N"
+  elif [ -e "$STATE/uu_ops_boot" ]; then
+    printf 'uuops|restart\t0\tuu_restart_needed\tG\tUURemote\t%s\t\t\t\n' "$OPS_USER"
+  fi
+}
+
+# Apple's welcome screens (Setup Assistant) open in the user account's
+# desktop, by the path of the program (ps.raw): after a macOS upgrade they
+# hold the desktop that auto-login opens, so neither the desktop nor the
+# remote-desktop program starts until someone clicks through them (F-14).
+# The account only.
+setup_assistant() {
+  [ -n "$C_STD_USER" ] && [ -s "$W/ps.raw" ] || return 0
+  awk -v u="$C_STD_USER" -v app="$SETUP_ASSISTANT_APP" -v need="$SETUP_ASSISTANT_SECONDS" '
+    { line = $0; sub(/^ *[0-9]+ +/, "", line); split(line, f, " "); if (f[1] != u) next
+      p = line; sub(/^[^ ]+ +[0-9.]+ +[0-9]+ +/, "", p)
+      if (p == app) { printf "setup|%s\t%s\tsetup_assistant\tG\tSetup Assistant\t%s\t\t\t\n", u, need, u; exit } }' "$W/ps.raw"
+}
+
 # merge STATEFILE CONDFILE: raise what has lasted long enough, clear what is
 # over. Writes the alerts to emit to $W/events.
 merge() {
   local st="$1" cond="$2"
-  touch "$st"
+  : >>"$st"
   awk -v now="$NOW" -v prevf="$st" -v newf="$st.new" -v evf="$W/events" '
     BEGIN { FS = OFS = "\t"; while ((getline l < prevf) > 0) { split(l, a, "\t"); prev[a[1]] = l; pf[a[1]] = a[2]; pr[a[1]] = a[3] } }
     { k = $1; first = (k in pf) ? pf[k] : now; raised = (k in pr) ? pr[k] : 0
@@ -815,7 +1585,7 @@ merge() {
 }
 
 alerts() {
-  local recent_api=0 recent_exp=0 line
+  local recent_api=0 recent_exp=0 line old keys new_keys nl=$'\n'
   : >"$W/events"
   if [ "$LAST_TS" -gt 0 ] && [ $((NOW - LAST_TS)) -gt "$GAP_SECONDS" ]; then
     printf 'raised\theartbeat_gap\t\t\t\t%s\t\t\n' "$((NOW - LAST_TS))" >>"$W/events"
@@ -824,8 +1594,9 @@ alerts() {
   merge "$STATE/alerts" "$W/cond"
   # A program calling the API directly and the machine being opened up to
   # others, within the same 24 hours.
-  recent_api="$(sed -n 's/^recent_api=\([0-9]*\)$/\1/p' "$STATE/recent" 2>/dev/null)"
-  recent_exp="$(sed -n 's/^recent_exp=\([0-9]*\)$/\1/p' "$STATE/recent" 2>/dev/null)"
+  kv_read "$STATE/recent" '^[0-9]*$' recent_api recent_exp
+  recent_api="$KV_recent_api"
+  recent_exp="$KV_recent_exp"
   recent_api="${recent_api:-0}"
   recent_exp="${recent_exp:-0}"
   grep -q $'^api|[^\t]*\t[0-9]*\t[1-9]' "$STATE/alerts" && recent_api="$NOW"
@@ -839,11 +1610,36 @@ alerts() {
   merge "$STATE/alerts-combo" "$W/cond2"
   # Changed since the last run: the system configuration, the system
   # extensions, device management, the system proxy.
+  # A fact the last round did not record at all (a monitor from before it
+  # was recorded, or a version that could not be read then) is not taken
+  # for a change.
   if [ -r "$STATE/s7sig" ]; then
+    old="$nl"
+    keys="$nl"
+    while IFS= read -r line || [ -n "$line" ]; do
+      old="$old$line$nl"
+      keys="$keys${line%%=*}$nl"
+    done <"$STATE/s7sig"
+    new_keys="$nl"
     while IFS= read -r line; do
-      grep -Fxq -- "$line" "$STATE/s7sig" ||
-        printf 'raised\tcomponent_changed\tG\t\t\t\t\t%s\n' "${line%%=*}" >>"$W/events"
+      new_keys="$new_keys${line%%=*}$nl"
+      case "$old" in
+        *"$nl$line$nl"*) ;;
+        *)
+          case "$keys" in
+            *"$nl${line%%=*}$nl"*) printf 'raised\tcomponent_changed\tG\t\t\t\t\t%s\n' "${line%%=*}" >>"$W/events" ;;
+          esac
+          ;;
+      esac
     done <"$W/s7sig"
+    # A fact that could not be read this round keeps its last value, so a
+    # change across that round is still seen.
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$new_keys" in
+        *"$nl${line%%=*}$nl"*) ;;
+        *) printf '%s\n' "$line" >>"$W/s7sig" ;;
+      esac
+    done <"$STATE/s7sig"
   fi
   cp "$W/s7sig" "$STATE/s7sig"
 
@@ -862,7 +1658,7 @@ alerts() {
     case "$line" in *'"state":"raised"'*) RAISED=$((RAISED + 1)) ;; esac
   done <"$W/alerts.json"
   # Open a detail window for each program an alert was raised about.
-  if [ -n "$(detail_options)" ]; then
+  if [ -n "$DETAIL_OPTS" ]; then
     awk -v now="$NOW" -v span="$DETAIL_SECONDS" 'BEGIN { FS = OFS = "\t" } $1 == "raised" && $4 != "" { print $4, $5, $2, now + span }' \
       "$W/events" >>"$STATE/details"
   fi
@@ -873,7 +1669,7 @@ alerts() {
 # the SHA-256 of its executable. Nothing for any other program.
 details() {
   local name user alert until remotes sha pid exe ident data
-  [ -n "$(detail_options)" ] || { rm -f "$STATE/details" "$STATE/exe"; return 0; }
+  [ -n "$DETAIL_OPTS" ] || { [ ! -e "$STATE/details" ] && [ ! -e "$STATE/exe" ] || rm -f "$STATE/details" "$STATE/exe"; return 0; }
   [ -r "$STATE/details" ] || return 0
   awk -v now="$NOW" 'BEGIN { FS = "\t" } $4 > now && !seen[$1 SUBSEP $2]++' "$STATE/details" >"$W/details"
   mv "$W/details" "$STATE/details"
@@ -889,13 +1685,13 @@ details() {
     if [ "$C_DETAIL_FINGERPRINT" = 1 ]; then
       pid="$(awk -v nm="$name" -v us="$user" 'BEGIN { FS = "\t" } $5 == nm && $2 == us { print $1; exit }' "$W/ps")"
       exe="$([ -z "$pid" ] || exe_of "$pid")"
-      if [ -n "$exe" ] && [ -f "$exe" ]; then
-        ident="$(stat -f '%i:%z:%m' "$exe" 2>/dev/null)"
+      if [ -n "$exe" ] && [ -f "$MACSETUP_SYSROOT$exe" ]; then
+        ident="$(stat -f '%i:%z:%m' "$MACSETUP_SYSROOT$exe" 2>/dev/null)"
         # Hashed again only when the file changed. Its bytes are hashed;
         # its contents are never stored or shown.
         sha="$(awk -v k="$name|$user|$ident" 'BEGIN { FS = "\t" } $1 == k { print $2 }' "$STATE/exe")"
         if [ -z "$sha" ]; then
-          sha="$(openssl dgst -sha256 <"$exe" | awk '{ print $NF }')"
+          sha="$(openssl dgst -sha256 <"$MACSETUP_SYSROOT$exe" | awk '{ print $NF }')"
           printf '%s\t%s\n' "$name|$user|$ident" "$sha" >>"$STATE/exe"
         fi
         data="$data,\"sha256\":$(jstr "$sha")"
@@ -907,8 +1703,68 @@ details() {
 
 # ----------------------------------------------------------------- S9 events
 
+# How many files and folders in the user's home changed since SINCE: a
+# count, never a name. ~/Library (application data and caches) and the
+# Trash are left out. The folders macOS protects (Desktop, Documents,
+# Downloads and others) are only seen with Full Disk Access for the monitor;
+# without it macOS refuses them, and the count would be partial, so it is
+# "unknown". The search stops after HOME_SCAN_SECONDS ("unknown" then) and
+# runs as a background task (taskpolicy -b: lowest CPU and disk priority)
+# at nice 10, inside a monitor that launchd already runs as Background with
+# low-priority disk access.
+#
+# home_search HOME [-maxdepth N]: the one search of the user's home. Prints
+# how many entries it found, then its exit status; what it could not read
+# is in $W/find.err.
+home_search() {
+  local home="$1" low=()
+  shift
+  ! command -v taskpolicy >/dev/null 2>&1 || low=(taskpolicy -b)
+  perl -e 'alarm shift; exec @ARGV or exit 127' "$HOME_SCAN_SECONDS" ${low[@]+"${low[@]}"} nice -n 10 find -P "$home" -mindepth 1 "$@" -xdev \
+    \( -path "$home/Library" -o -path "$home/.Trash" \) -prune -o -newer "$W/since" -print0 2>"$W/find.err" |
+    tr -dc '\000' | wc -c
+  printf '%s\n' "${PIPESTATUS[0]}"
+}
+
+# Refused by macOS: no Full Disk Access, so a partial count. (What it
+# refused stays in the round's work folder, which is deleted.)
+home_refused() { grep -q 'Operation not permitted' "$W/find.err" 2>/dev/null; }
+
+home_changes() {
+  local since="$1" home out n rc
+  home="$(std_user_home)"
+  if [ -z "$home" ] || [ ! -d "$home" ] || ! command -v perl >/dev/null 2>&1; then
+    printf '"unknown"'
+    return
+  fi
+  touch -t "$(date -r "$since" '+%Y%m%d%H%M.%S')" "$W/since" 2>/dev/null || { printf '"unknown"'; return; }
+  # First only the folders directly in the home (two levels, the same
+  # folders left out): the protected ones are among them. When macOS
+  # refuses one, the whole search would be refused it too and give
+  # "unknown"; it is not run.
+  home_search "$home" -maxdepth 2 >/dev/null
+  if home_refused; then
+    printf '"unknown"'
+    return
+  fi
+  out="$(home_search "$home")"
+  n="$(printf '%s\n' "$out" | awk 'NR == 1 { print $1 }')"
+  rc="$(printf '%s\n' "$out" | awk 'END { print $1 }')"
+  if home_refused; then
+    printf '"unknown"'
+    return
+  fi
+  # The search ends with 1 when it could not enter some folders; that still
+  # counts. A stop by the time limit does not.
+  if { [ "$rc" = 0 ] || [ "$rc" = 1 ]; } && [[ $n =~ ^[0-9]+$ ]]; then
+    printf '%s' "$n"
+  else
+    printf '"unknown"'
+  fi
+}
+
 hourly_events() {
-  local since until offset
+  local since until offset logok=1 changes watched=0 started pid h
   since="$(cat "$STATE/s9_since" 2>/dev/null)"
   [[ $since =~ ^[0-9]+$ ]] || since=$((NOW - 3600))
   # The clock went back: start again from the last hour.
@@ -920,17 +1776,53 @@ hourly_events() {
   # left out.
   last 2>/dev/null | head -n 200 >"$W/last" || true
   pmset -g log 2>/dev/null | awk '$4 ~ /^(Sleep|Wake|DarkWake|Start|Shutdown|Restart)$/' | tail -n 500 >"$W/pmset" || true
-  log show --start "$(date -r "$since" '+%Y-%m-%d %H:%M:%S')" --end "$(date -r "$until" '+%Y-%m-%d %H:%M:%S')" \
-    --style ndjson --predicate 'process == "sshd" OR process == "sshd-session" OR process == "screensharingd" OR (process == "authd" AND eventMessage CONTAINS "authoriz")' \
-    >"$W/logshow" 2>/dev/null || true
-  awk -v since="$since" -v until="$until" -v off="$offset" -v year="$(date -r "$NOW" +%Y)" -v W="$W" -v seenf="$STATE/s9_seen" "$AWK_LIB"'
-    function add(e, type, acct, right,   k) {
+  # sshd writes its login lines at the info level, which the log store does
+  # not keep: they stay in memory for some minutes, and log show finds those
+  # of the last minutes only (macOS 26.6.2, a real M4). Keeping them takes
+  # Full Disk Access, which the monitor does not have. The SSH login watch
+  # (cmd_ssh_watch) sees them as they are written; an hour it watched from
+  # its start, and is still watching, has complete SSH counts.
+  read -r started pid 2>/dev/null <"$SSH_WATCH" || true
+  # Still running: its process, root running bash, is in this round's ps.
+  if [[ ${started:-} =~ ^[0-9]+$ ]] && [[ ${pid:-} =~ ^[0-9]+$ ]] && [ "$started" -le "$since" ] &&
+    awk -v p="$pid" '$1 == p && $2 == "root" && $NF == "/bin/bash" { f = 1 } END { exit !f }' "$W/ps.raw" 2>/dev/null; then
+    watched=1
+  fi
+  # What it saw in the hour and the one before; older hours are removed.
+  : >"$W/sshwatch"
+  for h in $((since / 3600 - 1)) $((since / 3600)) $((until / 3600)); do
+    [ ! -e "$SSH_SEEN/$h" ] || cat "$SSH_SEEN/$h" >>"$W/sshwatch"
+  done
+  for h in "$SSH_SEEN"/*; do
+    [ -e "$h" ] || continue
+    [ "${h##*/}" -ge $((since / 3600 - 1)) ] 2>/dev/null || rm -f "$h"
+  done
+  log show --info --start "$(date -r "$since" '+%Y-%m-%d %H:%M:%S')" --end "$(date -r "$until" '+%Y-%m-%d %H:%M:%S')" \
+    --style ndjson --predicate 'process == "sshd" OR process == "sshd-session" OR process == "sshd-auth" OR process == "screensharingd" OR (process == "authd" AND eventMessage CONTAINS "authoriz")' \
+    >"$W/logshow" 2>/dev/null || logok=0
+  changes="$(home_changes "$since")"
+  awk -v since="$since" -v until="$until" -v off="$offset" -v year="$(date -r "$NOW" +%Y)" -v W="$W" -v seenf="$STATE/s9_seen" -v logok="$logok" -v watched="$watched" -v changes="$changes" "$AWK_LIB"'
+    function add(e, type, acct, right, addr,   k) {
       if (e < since - 3600 || e > until) return
       k = type "|" acct "|" e
       if (k in seen) return
       seen[k] = 1; print k >> seenf
       if (e <= since - 3600) return
-      ev[++n] = e; et[n] = type; ea[n] = acct; er[n] = right
+      ev[++n] = e; et[n] = type; ea[n] = acct; er[n] = right; eaddr[n] = addr
+      if (type == "ssh_accepted") ssh_ok++
+      if (type == "ssh_failed") ssh_failed++
+      if (type == "screensharing_failed") ssfail[acct]++
+      if (type == "screensharing_succeeded" && (ssok == "" || e < ssok)) ssok = e
+    }
+    # One SSH connection, by its source address and port: it logged in, or
+    # it tried with an account and did not. sshd writes several lines for
+    # one connection (a refused key only as the connection closing before
+    # it logged in), so lines are counted per connection, not per line.
+    function conn(ok, e, acct, addr, port,   k) {
+      k = addr " " port
+      if (!(k in cfirst)) { cfirst[k] = ++nconn; ckey[nconn] = k }
+      if (ok && !(k in cok)) { cok[k] = 1; ct[k] = e; cacct[k] = acct; caddr[k] = addr }
+      else if (!ok && !(k in cok) && !(k in cfail)) { cfail[k] = 1; ct[k] = e; cacct[k] = acct; caddr[k] = addr }
     }
     function lastepoch(mon, d, hm,   e, hh, mm) {
       split(hm, t, ":"); e = epoch_of(year, month(mon), d, t[1], t[2], 0, off)
@@ -954,35 +1846,62 @@ hourly_events() {
         split(l, f, " "); split(f[1], d, "-"); split(f[2], t, ":")
         add(epoch_of(d[1], d[2], d[3], t[1], t[2], t[3], f[3]), tolower(f[4]), "", "")
       }
+      # The SSH login watch: time, logged in (1) or not (0), account,
+      # address, port.
+      while ((getline l < (W "/sshwatch")) > 0) {
+        if (split(l, f, " ") == 5 && f[1] ~ /^[0-9]+$/) conn(f[2] == 1, f[1] + 0, f[3], f[4], f[5])
+      }
       while ((getline l < (W "/logshow")) > 0) {
-        if (!match(l, /"eventMessage":"([^"\\]|\\.)*"/)) continue
-        msg = substr(l, RSTART + 16, RLENGTH - 17); gsub(/\\\//, "/", msg); gsub(/\\"/, "\"", msg)
-        if (!match(l, /"timestamp":"[0-9-]+ [0-9:.]+[-+][0-9]+"/)) continue
-        ts = substr(l, RSTART + 13, RLENGTH - 14); split(ts, p, /[- :.+]/)
-        z = substr(ts, length(ts) - 4)
-        e = epoch_of(p[1], p[2], p[3], p[4], p[5], p[6], z)
+        if ((msg = ndjson_msg(l)) == "") continue
+        if ((e = ndjson_epoch(l)) < 0) continue
         proc = ""; if (match(l, /"processImagePath":"[^"]*"/)) { proc = substr(l, RSTART + 20, RLENGTH - 21); sub(/^.*\//, "", proc) }
-        type = ""; acct = ""; right = ""
+        type = ""; acct = ""; right = ""; addr = ""
         q = sprintf("%c", 39)
+        if (proc ~ /^sshd(-session|-auth)?$/) {
+          # Persisted lines of sshd (system library messages, errors) show
+          # that it ran. Its login lines in the store, those of the last
+          # minutes, add to what the watch saw.
+          sshd_ran = 1
+          if (ssh_conn(msg)) { conn(SC_OK, e, SC_ACCT, SC_ADDR, SC_PORT); continue }
+        }
         if (index(msg, "Succeeded authorizing right " q) == 1) { type = "auth_succeeded"; right = quoted(msg, q) }
         else if (index(msg, "Failed to authorize right " q) == 1 || index(msg, "Failed authorizing right " q) == 1) { type = "auth_failed"; right = quoted(msg, q) }
-        else if (proc ~ /^sshd(-session)?$/ && msg ~ /^Accepted [^ ]+ for [^ ]+ from /) { type = "ssh_accepted"; split(msg, w, " "); acct = w[4] }
-        else if (proc ~ /^sshd(-session)?$/ && msg ~ /^Failed [^ ]+ for (invalid user )?[^ ]+ from /) { type = "ssh_failed"; split(msg, w, " "); acct = (w[4] == "invalid") ? w[6] : w[4] }
         else if (proc == "screensharingd" && msg ~ /Authentication: (SUCCEEDED|FAILED) :: User Name: /) {
           type = (msg ~ /SUCCEEDED/) ? "screensharing_succeeded" : "screensharing_failed"; acct = msg; sub(/^.*User Name: /, "", acct); sub(/ .*$/, "", acct) }
         if (type == "") { dropped++; continue }
-        add(e, type, (acct == "" ? "" : safe(acct)), (right == "" ? "" : safe(right)))
+        add(e, type, (acct == "" ? "" : safe(acct)), (right == "" ? "" : safe(right)), "")
       }
+      for (i = 1; i <= nconn; i++) {
+        k = ckey[i]
+        if (!(k in cok) && !(k in cfail)) continue
+        # The SSH source address: an IPv4 or IPv6 address, nothing else.
+        addr = caddr[k]; if (addr !~ /^[0-9A-Fa-f.:]+$/ || length(addr) > 45) addr = ""
+        add(ct[k], (k in cok) ? "ssh_accepted" : "ssh_failed", safe(cacct[k]), "", addr)
+      }
+      # The SSH counts are known when the watch saw the whole hour, or when
+      # the log could be read and sshd did not run in it. Otherwise some or
+      # all of the logins may be missing: unknown, never 0 or a part.
+      sshok = (watched == 1 || (logok == 1 && sshd_ran != 1))
       printf "{\"since\":%s,\"until\":%s,\"events\":[", jstr(iso(since)), jstr(iso(until))
       for (i = 1; i <= n && i <= 500; i++) {
         printf "%s{\"t\":%s,\"type\":%s", (i > 1 ? "," : ""), jstr(iso(ev[i])), jstr(et[i])
         if (ea[i] != "") printf ",\"account\":%s", jstr(ea[i])
         if (er[i] != "") printf ",\"right\":%s", jstr(er[i])
+        if (eaddr[i] != "") printf ",\"addr\":%s", jstr(eaddr[i])
         printf "}"
       }
-      printf "],\"dropped\":%s}", jint(dropped)
+      # Counts for the hour, or "unknown" (above).
+      printf "],\"dropped\":%s,\"ssh_ok\":%s,\"ssh_failed\":%s,\"home_changes\":%s}", jint(dropped), (sshok ? jint(ssh_ok) : "\"unknown\""), (sshok ? jint(ssh_failed) : "\"unknown\""), changes
+      # Failed Screen Sharing logins per account, for the alert
+      # (screensharing_failures).
+      for (a in ssfail) printf "%s\t%d\n", a, ssfail[a] > (W "/ss_failed")
+      # The first Screen Sharing login that succeeded: the proof that it
+      # accepts logins, which its loaded service alone is not (F-20).
+      if (ssok != "") printf "%d\n", ssok > (W "/ss_ok")
     }' >"$W/events.json"
   emit events "$(cat "$W/events.json")"
+  if [ -e "$W/ss_failed" ]; then mv "$W/ss_failed" "$STATE/ss_failed"; else rm -f "$STATE/ss_failed"; fi
+  [ ! -s "$W/ss_ok" ] || [ -s "$STATE/ss_login_seen" ] || mv "$W/ss_ok" "$STATE/ss_login_seen"
   printf '%s\n' "$until" >"$STATE/s9_since"
   tail -n 2000 "$STATE/s9_seen" >"$STATE/s9_seen.new" && mv "$STATE/s9_seen.new" "$STATE/s9_seen"
 }
@@ -1096,13 +2015,24 @@ upload_pending() {
 # The SHA-256 of a finished day file, sent to the timestamp services that
 # are configured (none by default). Only the 32-byte fingerprint leaves the
 # machine, never a record.
-stamp_file() {
-  local file="$1" day hash ots="unset" tsa="unset" code lines
-  day="$(basename "$file" .jsonl)"
-  hash="$(openssl dgst -sha256 <"$file" | awk '{ print $NF }')"
-  lines="$(wc -l <"$file" | tr -d ' ')"
-  printf '%s' "$hash" | xxd -r -p >"$W/digest"
-  if [ -n "$C_OTS_URL" ]; then
+#
+# A service that does not answer (the free RFC 3161 service was down for a
+# day on 2026-12-10, F-12) is asked again: 5 minutes later, then each time
+# twice as long after, at most 2 hours apart, until the end of the day after
+# the file's own day (UTC). state/stamp-pending keeps, per day still owed:
+# the day, the result so far of each service (unset, ok, failed), the
+# attempts so far and when to try next. The daily record is written once,
+# when every configured service has answered or the time is up; it says how
+# many attempts it took. A service still failing then raises
+# timestamp_failed, once, naming the service.
+
+# stamp_service ots|tsa HASH DAY: one request; sets STAMP_RESULT to ok or
+# failed and keeps the receipt.
+STAMP_RESULT=""
+stamp_service() {
+  local hash="$2" day="$3" code
+  STAMP_RESULT=failed
+  if [ "$1" = ots ]; then
     code="$(curl --proto '=https' --tlsv1.2 -sS --max-time 60 -o "$W/ots" -w '%{http_code}' -X POST \
       -H 'Accept: application/vnd.opentimestamps.v1' --data-binary "@$W/digest" "${C_OTS_URL%/}/digest" 2>>"$LOG")"
     if [ "$code" = 200 ] && [ -s "$W/ots" ]; then
@@ -1112,42 +2042,104 @@ stamp_file() {
         printf '004f70656e54696d657374616d7073000050726f6f6600bf89e2e884e892940108%s' "$hash" | xxd -r -p
         cat "$W/ots"
       } >"$RECEIPTS/$day.jsonl.ots"
-      ots=ok
+      STAMP_RESULT=ok
     else
-      ots=failed
       log_line "OpenTimestamps 没有成功（HTTP ${code:-无应答}）：$day"
     fi
-  fi
-  if [ -n "$C_TSA_URL" ]; then
+  else
     # An RFC 3161 request for a SHA-256 digest, with the certificate.
     printf '30390201013031300d060960864801650304020105000420%s0101ff' "$hash" | xxd -r -p >"$W/tsq"
     code="$(curl --proto '=https' --tlsv1.2 -sS --max-time 60 -o "$W/tsr" -w '%{http_code}' -X POST \
       -H 'Content-Type: application/timestamp-query' --data-binary "@$W/tsq" "$C_TSA_URL" 2>>"$LOG")"
     if [ "$code" = 200 ] && [ "$(head -c 1 "$W/tsr" 2>/dev/null | hex_of)" = 30 ]; then
       cp "$W/tsr" "$RECEIPTS/$day.jsonl.tsr"
-      tsa=ok
+      STAMP_RESULT=ok
     else
-      tsa=failed
       log_line "RFC 3161 时间戳没有成功（HTTP ${code:-无应答}）：$day"
     fi
   fi
+}
+
+# stamp_day DAY OTS TSA ATTEMPTS: one attempt for a finished day, for the
+# configured services that have not answered yet (OTS and TSA: the results
+# so far, "" for none). Writes the daily record when it is done, else a line
+# for state/stamp-pending to $W/pending.
+stamp_day() {
+  local day="$1" ots="$2" tsa="$3" attempts="$4" file hash lines start wait service i
+  file="$RECORDS/$day.jsonl"
+  # Deleted meanwhile (kept RETENTION_DAYS): nothing left to stamp.
+  [ -e "$file" ] || return 0
+  hash="$(openssl dgst -sha256 <"$file" | awk '{ print $NF }')"
+  lines="$(wc -l <"$file" | tr -d ' ')"
+  printf '%s' "$hash" | xxd -r -p >"$W/digest"
+  if [ -z "$C_OTS_URL" ]; then
+    [ "$ots" = ok ] || ots="unset"
+  elif [ "$ots" != ok ]; then
+    stamp_service ots "$hash" "$day"
+    ots="$STAMP_RESULT"
+  fi
+  if [ -z "$C_TSA_URL" ]; then
+    [ "$tsa" = ok ] || tsa="unset"
+  elif [ "$tsa" != ok ]; then
+    stamp_service tsa "$hash" "$day"
+    tsa="$STAMP_RESULT"
+  fi
   chmod 640 "$RECEIPTS/$day".jsonl.* 2>/dev/null || true
   chown root:admin "$RECEIPTS/$day".jsonl.* 2>/dev/null || true
-  emit daily "{\"date\":$(jstr "$day"),\"file_sha256\":$(jstr "$hash"),\"lines\":${lines:-0},\"ots\":\"$ots\",\"tsa\":\"$tsa\"}"
+  attempts=$((attempts + 1))
+  if [ "$ots" = failed ] || [ "$tsa" = failed ]; then
+    start="$(date -u -j -f '%Y-%m-%d %H:%M:%S' "$day 00:00:00" +%s 2>/dev/null)"
+    if [[ $start =~ ^[0-9]+$ ]] && [ "$NOW" -lt $((start + 2 * DAY_SECONDS)) ]; then
+      wait="$STAMP_RETRY_FIRST"
+      for ((i = 1; i < attempts && wait < STAMP_RETRY_MAX; i++)); do wait=$((wait * 2)); done
+      [ "$wait" -le "$STAMP_RETRY_MAX" ] || wait="$STAMP_RETRY_MAX"
+      printf '%s %s %s %s %s\n' "$day" "$ots" "$tsa" "$attempts" "$((NOW + wait))" >>"$W/pending"
+      return 0
+    fi
+  fi
+  emit daily "{\"date\":$(jstr "$day"),\"file_sha256\":$(jstr "$hash"),\"lines\":${lines:-0},\"ots\":\"$ots\",\"tsa\":\"$tsa\",\"attempts\":$attempts}"
   printf '%s\n' "$day" >>"$STATE/stamped"
+  for service in ots tsa; do
+    if { [ "$service" = ots ] && [ "$ots" = failed ]; } || { [ "$service" = tsa ] && [ "$tsa" = failed ]; }; then
+      emit alert "{\"alert\":\"timestamp_failed\",\"state\":\"raised\",\"category\":\"G\",\"value\":$attempts,\"check\":\"$service\"}"
+      RAISED=$((RAISED + 1))
+    fi
+  done
+}
+
+# The days whose timestamps are still owed and due again (any round).
+stamp_retries() {
+  local day ots tsa attempts next
+  [ -s "$STATE/stamp-pending" ] || return 0
+  : >"$W/pending"
+  while read -r day ots tsa attempts next; do
+    [[ $day =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && [[ $attempts =~ ^[0-9]+$ ]] && [[ $next =~ ^[0-9]+$ ]] || continue
+    if [ "$NOW" -lt "$next" ]; then
+      printf '%s %s %s %s %s\n' "$day" "$ots" "$tsa" "$attempts" "$next" >>"$W/pending"
+    else
+      stamp_day "$day" "$ots" "$tsa" "$attempts"
+    fi
+  done <"$STATE/stamp-pending"
+  mv "$W/pending" "$STATE/stamp-pending"
 }
 
 daily() {
   local today file day cutoff
-  today="$(day_of "$NOW")"
-  [ "$(cat "$STATE/daily" 2>/dev/null)" != "$today" ] || return 0
-  touch "$STATE/stamped"
+  local last
+  today="$NOW_DAY"
+  stamp_retries
+  text_of last "$STATE/daily"
+  [ "$last" != "$today" ] || return 0
+  touch "$STATE/stamped" "$STATE/stamp-pending"
+  : >"$W/pending"
   for file in "$RECORDS"/*.jsonl; do
     [ -e "$file" ] || continue
     day="$(basename "$file" .jsonl)"
     [ "$day" \< "$today" ] || continue
-    grep -Fxq -- "$day" "$STATE/stamped" || stamp_file "$file"
+    grep -Fxq -- "$day" "$STATE/stamped" || grep -q "^$day " "$STATE/stamp-pending" ||
+      stamp_day "$day" "" "" 0
   done
+  cat "$W/pending" >>"$STATE/stamp-pending"
   # Kept for RETENTION_DAYS (90 by default), then deleted.
   cutoff="$(day_of $((NOW - C_RETENTION_DAYS * DAY_SECONDS)))"
   for file in "$RECORDS"/*.jsonl "$RECEIPTS"/*; do
@@ -1170,9 +2162,9 @@ daily() {
 # nothing that was recorded.
 write_status() {
   local dir chain_ok=1 file lastline
-  dir="$(dirname "$STATUS")"
-  mkdir -p "$dir"
-  file="$RECORDS/$(day_of "$NOW").jsonl"
+  dir="${STATUS%/*}"
+  [ -d "$dir" ] || mkdir -p "$dir"
+  file="$RECORDS/$NOW_DAY.jsonl"
   if [ -s "$file" ]; then
     lastline="$(tail -n 1 "$file")"
     [ "$(printf '%s' "$lastline" | sha256_stdin)" = "$LAST_HASH" ] || chain_ok=0
@@ -1185,10 +2177,13 @@ write_status() {
     printf 'chain_tail_ok=%s\n' "$chain_ok"
     printf 'rejected=%s\n' "$REJECTED"
     printf 'upload=%s\n' "$UPLOAD_STATE"
-    printf 'last_upload_ok_epoch=%s\n' "$(sed -n 's/^ok=//p' "$STATE/upload" 2>/dev/null)"
-    printf 'last_upload_error=%s\n' "$(sed -n 's/^error=//p' "$STATE/upload" 2>/dev/null)"
+    kv_read "$STATE/upload" "" ok error
+    printf 'last_upload_ok_epoch=%s\n' "$KV_ok"
+    printf 'last_upload_error=%s\n' "$KV_error"
     if [ -n "$C_OTS_URL" ] || [ -n "$C_TSA_URL" ]; then printf 'timestamps=configured\n'; else printf 'timestamps=unset\n'; fi
-    printf 'detail_options=%s\n' "$(detail_options | tr ' ' ',')"
+    printf 'detail_options=%s\n' "${DETAIL_OPTS// /,}"
+    # When a Screen Sharing login first succeeded (verify.sh, F-20).
+    printf 'ss_login_seen_epoch=%s\n' "$(cat "$STATE/ss_login_seen" 2>/dev/null || true)"
   } >"$STATUS.new.$$"
   chmod 644 "$STATUS.new.$$"
   mv "$STATUS.new.$$" "$STATUS"
@@ -1201,11 +2196,12 @@ cmd_run() {
   require_root run
   load_config
   [ -n "$C_MACHINE_ID" ] || die "配置里没有 MACHINE_ID（${CONFIG}）。"
-  mkdir -p "$STATE" "$RECORDS" "$RECEIPTS"
+  DETAIL_OPTS="$(detail_options)"
+  [ -d "$STATE" ] && [ -d "$RECORDS" ] && [ -d "$RECEIPTS" ] || mkdir -p "$STATE" "$RECORDS" "$RECEIPTS"
   chmod 700 "$STATE"
   chmod 750 "$RECORDS" "$RECEIPTS"
   chown root:admin "$RECORDS" "$RECEIPTS" 2>/dev/null || true
-  NOW="$(now_epoch)"
+  set_now
   # One round at a time; a lock left by a round that died is cleared after
   # 30 minutes.
   if ! mkdir "$STATE/lock" 2>/dev/null; then
@@ -1227,7 +2223,7 @@ cmd_run() {
   routine
   alerts
   details
-  hourly_last="$(cat "$STATE/hourly" 2>/dev/null)"
+  text_of hourly_last "$STATE/hourly"
   [[ $hourly_last =~ ^[0-9]+$ ]] || hourly_last=0
   daily
   if [ $((NOW - hourly_last)) -ge 3600 ]; then
@@ -1241,6 +2237,33 @@ cmd_run() {
     upload_configured && UPLOAD_STATE=configured
   fi
   write_status
+}
+
+# ---------------------------------------------------------- SSH login watch
+
+# Run by its own launchd service (lib/monitor.sh), which starts it again
+# whenever it ends. It watches sshd's lines as macOS writes them, which
+# needs no Full Disk Access, and keeps of each connection that logged in or
+# tried an account only: time, logged in or not, account, source address and
+# port, one file per hour, read and removed by hourly_events. Nothing else
+# of the lines is kept. It notes when it started and its process, so an hour
+# it did not watch throughout is not taken as complete.
+cmd_ssh_watch() {
+  require_root ssh-watch
+  mkdir -p "$SSH_SEEN"
+  chmod 700 "$STATE"
+  printf '%s %s\n' "$(date -u +%s)" "$$" >"$SSH_WATCH.new" && mv "$SSH_WATCH.new" "$SSH_WATCH"
+  log stream --level info --style ndjson --predicate 'process == "sshd-session" OR process == "sshd-auth"' 2>/dev/null |
+    awk -v dir="$SSH_SEEN" "$AWK_LIB"'
+      {
+        if (!ssh_conn(ndjson_msg($0)) || (e = ndjson_epoch($0)) < 0) next
+        acct = SC_ACCT; if (acct !~ /^[A-Za-z0-9._@+-]+$/ || length(acct) > 64) acct = "(other)"
+        addr = SC_ADDR; if (addr !~ /^[0-9A-Fa-f.:]+$/ || length(addr) > 45) addr = "-"
+        port = SC_PORT; if (port !~ /^[0-9]+$/) next
+        f = dir "/" int(e / 3600)
+        print e, SC_OK, acct, addr, port >>f
+        close(f)
+      }'
 }
 
 # -------------------------------------------------------------------- check
@@ -1287,10 +2310,100 @@ cmd_check() {
   return "$bad"
 }
 
+# ----------------------------------------------------------------- evidence
+
+# A time as UTC "YYYY-MM-DDTHH:MM:SSZ", from that form or from local time
+# "YYYY-MM-DD HH:MM".
+utc_of() {
+  local e
+  if [[ $1 =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+    printf '%s' "$1"
+  elif [[ $1 =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}$ ]]; then
+    e="$(date -j -f '%Y-%m-%d %H:%M:%S' "$1:00" +%s 2>/dev/null)" && iso "$e"
+  else
+    return 1
+  fi
+}
+
+# What the record says about one time window: whether the machine was
+# reachable, the remote-desktop program's state, SSH counts and whether the
+# user account was in use. Reads record files (on this machine, or copies
+# downloaded from the store); changes nothing. Run "check" on the same
+# files first: it proves they are complete and unchanged.
+cmd_evidence() {
+  local from="" to="" files=() f
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --from) from="${2:-}"; shift ;;
+      --to) to="${2:-}"; shift ;;
+      *) files+=("$1") ;;
+    esac
+    shift
+  done
+  if ! from="$(utc_of "$from")" || ! to="$(utc_of "$to")"; then
+    die "用法：macsetup-monitor evidence --from <时间> --to <时间> [文件...]；时间写成 2026-12-01T10:00:00Z（UTC）或 \"2026-12-01 18:00\"（本机时间）。"
+  fi
+  [[ $from < $to ]] || die "--from 要早于 --to。"
+  if [ "${#files[@]}" -eq 0 ]; then
+    for f in "$RECORDS"/*.jsonl; do [ -e "$f" ] && files+=("$f"); done
+  fi
+  [ "${#files[@]}" -gt 0 ] || die "没有记录文件（${RECORDS}）。"
+  cat "${files[@]}" | awk -v from="$from" -v to="$to" "$AWK_LIB"'
+    function val(s, key,   k) {
+      if (!match(s, "\"" key "\":(\"[^\"]*\"|[-0-9.]+|true|false)")) return "-"
+      k = substr(s, RSTART + length(key) + 3, RLENGTH - length(key) - 3); gsub(/"/, "", k); return k
+    }
+    # Numbers, not text: epoch_of compares the month with 2.
+    function ep(t) { return epoch_of(substr(t, 1, 4) + 0, substr(t, 6, 2) + 0, substr(t, 9, 2) + 0, substr(t, 12, 2) + 0, substr(t, 15, 2) + 0, substr(t, 18, 2) + 0, "+0000") }
+    BEGIN {
+      printf "窗口（UTC）：%s 到 %s\n\n", from, to
+      printf "每 5 分钟（routine）：\n%-20s  %-7s  %-10s  %-10s  %-8s  %-12s  %-10s  %-10s  %-9s  %-8s  %s\n", \
+        "time", "net", "uu_daemon", "uu_agent", "uu_conns", "user_session", "console", "hid_idle_s", "user_cpu", "procs", "claude"
+    }
+    {
+      if (!match($0, /"ts":"[0-9TZ:-]+"/)) next
+      t = substr($0, RSTART + 6, RLENGTH - 7)
+      if (t < from || t > to) next
+      if (!match($0, /"kind":"[a-z]+"/)) next
+      kind = substr($0, RSTART + 8, RLENGTH - 9)
+      if (kind == "routine") {
+        s10 = ""; if (match($0, /"s10":\{[^}]*\}/)) s10 = substr($0, RSTART, RLENGTH)
+        e = ep(t)
+        if (last != "" && e - last > 600) gaps[++ng] = last_t " 到 " t "：" int((e - last) / 60) " 分钟没有记录"
+        if (first == "") first = t
+        last = e; last_t = t; nr++
+        printf "%-20s  %-7s  %-10s  %-10s  %-8s  %-12s  %-10s  %-10s  %-9s  %-8s  %s\n", t, \
+          (s10 == "" ? "-" : val(s10, "net")), (s10 == "" ? "-" : val(s10, "uu_daemon")), (s10 == "" ? "-" : val(s10, "uu_agent")), \
+          (s10 == "" ? "-" : val(s10, "uu_conns")), (s10 == "" ? "-" : val(s10, "user_session")), \
+          val($0, "console_user"), (s10 == "" ? "-" : val(s10, "hid_idle_s")), (s10 == "" ? "-" : val(s10, "user_cpu")), \
+          (s10 == "" ? "-" : val(s10, "user_procs")), (s10 == "" ? "-" : val(s10, "claude_running"))
+      } else if (kind == "events") {
+        line = sprintf("%s 到 %s：SSH 成功 %s、失败 %s；主目录改动 %s", val($0, "since"), val($0, "until"), val($0, "ssh_ok"), val($0, "ssh_failed"), val($0, "home_changes"))
+        rest = $0; list = ""
+        while (match(rest, /"t":"[0-9TZ:-]+","type":"[a-z_]+"(,"account":"[^"]*")?(,"right":"[^"]*")?(,"addr":"[^"]*")?/)) {
+          one = substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH)
+          list = list "\n    " val(one, "t") "  " val(one, "type") (index(one, "\"account\"") ? "  " val(one, "account") : "") (index(one, "\"addr\"") ? "  " val(one, "addr") : "")
+        }
+        hourly[++nh] = line list
+      } else if (kind == "alert") {
+        alerts[++na] = t "  " val($0, "alert") "  " val($0, "state") "  " val($0, "name")
+      }
+    }
+    END {
+      if (nr == 0) printf "（这个窗口里没有 routine 记录：机器关机、休眠、断网之外的情况，或监测没有运行）\n"
+      printf "\n每小时（events）：\n"; if (nh == 0) printf "  （没有）\n"; for (i = 1; i <= nh; i++) printf "  %s\n", hourly[i]
+      printf "\n提醒（alert）：\n"; if (na == 0) printf "  （没有）\n"; for (i = 1; i <= na; i++) printf "  %s\n", alerts[i]
+      printf "\n记录之间超过 10 分钟的间隔：\n"; if (ng == 0) printf "  （没有）\n"; for (i = 1; i <= ng; i++) printf "  %s\n", gaps[i]
+      if (nr > 0) printf "\nroutine 共 %d 条；窗口内第一条 %s，最后一条 %s。\n", nr, first, last_t
+    }'
+}
+
 case "${1:-}" in
   run) cmd_run ;;
   check) shift; cmd_check "$@" ;;
+  evidence) shift; cmd_evidence "$@" ;;
   configure) shift; cmd_configure "$@" ;;
   set-credential) cmd_set_credential ;;
-  *) die "用法：macsetup-monitor run | check [--options A,B] 文件... | configure KEY=VALUE... | set-credential" ;;
+  ssh-watch) cmd_ssh_watch ;;
+  *) die "用法：macsetup-monitor run | check [--options A,B] 文件... | evidence --from <时间> --to <时间> [文件...] | configure KEY=VALUE... | set-credential | ssh-watch" ;;
 esac

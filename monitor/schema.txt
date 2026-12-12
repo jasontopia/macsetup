@@ -5,7 +5,8 @@
 #   <kind> <path> <type> [<option>,...]
 #
 # kind "*" is the envelope every record has. A path names a value inside
-# the record; "[]" is any element of an array. Types: string, number, bool.
+# the record; "[]" is any element of an array. Types: string, number, bool,
+# and measure: a number, or the string "unknown" when it could not be read.
 # A line with options is allowed only while one of those options is on in
 # the configuration. They are off by default.
 
@@ -82,6 +83,9 @@ routine  data.s7.apps[].name            string
 routine  data.s7.apps[].present         bool
 routine  data.s7.apps[].signed          bool
 routine  data.s7.system                 string
+# macOS's version and build (for example 27.2.1 and 26B131), or "unknown".
+routine  data.s7.os_version             string
+routine  data.s7.os_build               string
 routine  data.s7.sysext[].team          string
 routine  data.s7.sysext[].bundle        string
 routine  data.s7.sysext[].state         string
@@ -93,6 +97,35 @@ routine  data.s7.proxy.socks            bool
 routine  data.s7.proxy.pac              bool
 routine  data.s7.proxy.auto             bool
 routine  data.s7.failed[]               string
+# S10 reachability and use of the user account: states, counts and
+# durations only, never a name, path, command line, window or address.
+#   net up|down|unknown; uu_daemon and uu_agent running|stopped|not_loaded|unknown
+#   (uu_agent also no_session); user_session console|background|none|unknown;
+#   claude_running yes|no|unknown. uu_conns: established connections to other
+#   machines held by the remote-desktop program's own processes, taken for
+#   it by program file and code signature, never by name.
+#   ts_daemon: Tailscale's service, running|stopped|not_loaded|unknown;
+#   ts_state: Tailscale's own state word (Running, NeedsLogin, Stopped, ...),
+#   not_installed or unknown. Never a device, account or address.
+#   ss_state: macOS's Screen Sharing, on|off|unknown.
+#   uu_ops: the remote-desktop program in the maintenance administrator
+#   account (/etc/macsetup/ops of the running system), taken by the path of
+#   its program files: app (the program itself or its server runs there),
+#   agent (only its background agent), none, or unknown (no such account,
+#   or the process list cannot be read).
+routine  data.s10.net                   string
+routine  data.s10.uu_daemon             string
+routine  data.s10.uu_agent              string
+routine  data.s10.uu_conns              measure
+routine  data.s10.ts_daemon             string
+routine  data.s10.ts_state              string
+routine  data.s10.ss_state              string
+routine  data.s10.uu_ops                string
+routine  data.s10.user_session          string
+routine  data.s10.hid_idle_s            measure
+routine  data.s10.user_procs            measure
+routine  data.s10.user_cpu              measure
+routine  data.s10.claude_running        string
 # Whether this machine sends its records anywhere.
 routine  data.upload_configured         bool
 
@@ -103,7 +136,14 @@ events   data.events[].t                string
 events   data.events[].type             string
 events   data.events[].account          string
 events   data.events[].right            string
+# The source address of an SSH login, successful or not.
+events   data.events[].addr             string
 events   data.dropped                   number
+# Counts for the hour: SSH logins that succeeded and failed (no names, no
+# addresses), and files and folders changed in the user's home (no names).
+events   data.ssh_ok                    measure
+events   data.ssh_failed                measure
+events   data.home_changes              measure
 
 # When an alert is raised or cleared. Alerts only tell a person to look.
 alert    data.alert                     string
@@ -115,12 +155,15 @@ alert    data.value                     number
 alert    data.list                      string
 alert    data.check                     string
 
-# Once a day: the fingerprint of the previous day's record file.
+# Once a day: the fingerprint of the previous day's record file, written
+# when every configured timestamp service has answered or the retries ran
+# out (the end of the next day, UTC); attempts is how many rounds asked.
 daily    data.date                      string
 daily    data.file_sha256               string
 daily    data.lines                     number
 daily    data.ots                       string
 daily    data.tsa                       string
+daily    data.attempts                  number
 
 # Only with an option on: more about the one program an alert is about.
 detail   data.alert                     string  DETAIL_ADDRESSES,DETAIL_FINGERPRINT

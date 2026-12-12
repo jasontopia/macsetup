@@ -8,6 +8,9 @@
 #   ./monitor.sh install [--machine-id <id>]   install or update it, and start it
 #   ./monitor.sh configure <options>           where records and fingerprints go, see below
 #   ./monitor.sh uninstall [--delete-records]  stop and remove it; records stay unless asked
+#   ./monitor.sh evidence --from <time> --to <time>
+#                                              what the records say about one time window
+#                                              (read-only; an administrator account)
 #
 #   configure options (a value of "none" removes the setting):
 #     --upload-endpoint https://<host>   S3-compatible store, e.g. https://<account>.r2.cloudflarestorage.com
@@ -18,8 +21,11 @@
 #     --tsa-url https://...              RFC 3161 timestamp service
 #     --check-apps /Applications/A.app:/Applications/B.app
 #                                        apps whose signature is checked every round
-#     --detail-addresses on|off          beyond the website's sentence: needs the owner's decision
-#     --detail-fingerprint on|off        beyond the website's sentence: needs the owner's decision
+#     --ops-network <name>.ts.net        the operators' Tailscale network, by its DNS
+#                                        name: verify.sh fails and the monitor alerts
+#                                        when the Mac is not in it
+#     --detail-addresses on|off          beyond the default record set: needs the owner's decision
+#     --detail-fingerprint on|off        beyond the default record set: needs the owner's decision
 #
 # install, configure and uninstall need administrator rights: run them in the
 # maintenance administrator account. They refuse the user
@@ -34,10 +40,18 @@ cd "$(dirname "$0")"
 # shellcheck source=lib/monitor.sh
 . ./lib/monitor.sh
 
-usage="用法：./monitor.sh status | install [--machine-id <编号>] | configure <选项> | uninstall [--delete-records]（可加 --dry-run）"
+usage="用法：./monitor.sh status | install [--machine-id <编号>] | configure <选项> | uninstall [--delete-records]（可加 --dry-run）| evidence --from <时间> --to <时间>"
 
 action="${1:-}"
 [ $# -eq 0 ] || shift
+
+# Reading the records for a time window: the monitor program does it, from
+# any account that can read them (administrators). Changes nothing.
+if [ "$action" = evidence ]; then
+  [ -r "$MON_PROG" ] || die "监测程序没有安装（${MON_PROG}）。"
+  exec /bin/bash "$MON_PROG" evidence "$@"
+fi
+banner
 machine_id=""
 delete_records=0
 settings=()
@@ -61,7 +75,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --delete-records) delete_records=1 ;;
-    --upload-endpoint | --upload-bucket | --upload-region | --ots-url | --tsa-url | --check-apps)
+    --upload-endpoint | --upload-bucket | --upload-region | --ots-url | --tsa-url | --check-apps | --ops-network)
       [ $# -ge 2 ] || die "$1 需要一个值。"
       case "$1" in
         --upload-endpoint) add_setting UPLOAD_ENDPOINT "$2" ;;
@@ -70,6 +84,7 @@ while [ $# -gt 0 ]; do
         --ots-url) add_setting OTS_URL "$2" ;;
         --tsa-url) add_setting TSA_URL "$2" ;;
         --check-apps) add_setting CHECK_APPS "$2" ;;
+        --ops-network) add_setting OPS_NETWORK "$2" ;;
       esac
       shift
       ;;
@@ -111,6 +126,7 @@ show_status() {
   fi
   note "已安装：$MON_PROG"
   if mon_loaded; then note "launchd 服务 ${MON_LABEL}：已加载（每 5 分钟运行一次，以 root 运行）"; else note "launchd 服务 ${MON_LABEL}：未加载"; fi
+  if mon_ssh_loaded; then note "launchd 服务 ${MON_SSH_LABEL}：已加载（一直运行，记下每次 SSH 登录，以 root 运行）"; else note "launchd 服务 ${MON_SSH_LABEL}：未加载（SSH 登录次数记 unknown）"; fi
   note "机器编号：$(mon_status machine)"
   last="$(mon_status last_run_epoch)"
   if [ -n "$last" ]; then
@@ -141,6 +157,8 @@ up_to_date() {
     cmp -s monitor/macsetup-monitor.sh "$MON_PROG" &&
     cmp -s monitor/schema.txt "$MON_SCHEMA" &&
     [ "$(mon_plist_text)" = "$(cat "$MON_PLIST" 2>/dev/null)" ] &&
+    mon_ssh_loaded &&
+    [ "$(mon_ssh_plist_text)" = "$(cat "$MON_SSH_PLIST" 2>/dev/null)" ] &&
     [ "$(mon_config MACHINE_ID)" = "$machine_id" ] &&
     [ "$(mon_config STD_USER)" = "$std_user" ]
 }
@@ -171,6 +189,7 @@ install_monitor() {
   fi
   if is_dry_run; then
     printf '  [演练] 将安装监测程序：%s（root 所有），launchd 服务 %s，每 5 分钟运行一次\n' "$MON_PROG" "$MON_LABEL"
+    printf '  [演练] 和一直运行、记下每次 SSH 登录的 launchd 服务 %s\n' "$MON_SSH_LABEL"
     printf '  [演练] 机器编号 %s，用户账户 %s\n' "$machine_id" "$std_user"
     return 0
   fi
@@ -187,6 +206,11 @@ install_monitor() {
   sudo_install "$plist_tmp" "$MON_PLIST" 644
   rm -f "$plist_tmp"
   /usr/bin/plutil -lint "$MON_PLIST" >/dev/null 2>&1 || die "生成的 $MON_PLIST 不是有效的属性列表。"
+  plist_tmp="$(mktemp)"
+  mon_ssh_plist_text >"$plist_tmp"
+  sudo_install "$plist_tmp" "$MON_SSH_PLIST" 644
+  rm -f "$plist_tmp"
+  /usr/bin/plutil -lint "$MON_SSH_PLIST" >/dev/null 2>&1 || die "生成的 $MON_SSH_PLIST 不是有效的属性列表。"
 
   started="$(date -u +%s)"
   if mon_loaded; then
@@ -196,6 +220,13 @@ install_monitor() {
     die "launchd 没有加载 ${MON_LABEL}。请保留以上输出并联系运维。"
   sudo launchctl kickstart -k "system/$MON_LABEL" >/dev/null 2>&1 || true
   mon_loaded || die "launchd 服务 $MON_LABEL 没有加载。"
+  # The SSH login watch, started again on the program just installed.
+  if mon_ssh_loaded; then
+    sudo launchctl bootout "system/$MON_SSH_LABEL" >/dev/null 2>&1 || true
+  fi
+  sudo launchctl bootstrap system "$MON_SSH_PLIST" ||
+    die "launchd 没有加载 ${MON_SSH_LABEL}。请保留以上输出并联系运维。"
+  mon_ssh_loaded || die "launchd 服务 $MON_SSH_LABEL 没有加载。"
   ok "监测程序已安装并启动：每 5 分钟记录一次（launchd 服务 ${MON_LABEL}，以 root 运行，用户账户停不掉、改不了）"
   ok "机器编号：${machine_id}；用户账户：$std_user"
 
@@ -217,7 +248,7 @@ install_monitor() {
 }
 
 configure_monitor() {
-  local id="" sec="" pair
+  local id="" sec="" pair tty_before
   require_operator "配置"
   mon_installed || die "监测程序没有安装。请先运行 ./monitor.sh install。"
   [ "${#settings[@]}" -gt 0 ] || [ "$ask_credential" = 1 ] || die "没有要改的设置。$usage"
@@ -228,10 +259,19 @@ configure_monitor() {
   fi
   if [ "$ask_credential" = 1 ]; then
     [ -t 0 ] || die "上传凭证只能在终端里输入，当前不是交互终端。"
+    # The terminal stops showing input before the first prompt appears, and
+    # until both lines are read. read -s alone shows the prompt a moment
+    # before it hides the input, so what arrives in that moment would be
+    # shown.
+    tty_before="$(stty -g)"
+    trap 'stty "$tty_before"' EXIT
+    stty -echo
     read -r -s -p "Access Key ID（输入时不显示）：" id
     printf '\n'
     read -r -s -p "Secret Access Key（输入时不显示）：" sec
     printf '\n'
+    stty "$tty_before"
+    trap - EXIT
   fi
   ensure_sudo "配置监测程序"
   if [ "${#settings[@]}" -gt 0 ]; then
@@ -243,7 +283,9 @@ configure_monitor() {
     sec=""
   fi
   sudo launchctl kickstart -k "system/$MON_LABEL" >/dev/null 2>&1 || true
-  ok "已保存。新设置从这一轮开始生效：./monitor.sh status 查看结果。"
+  # status shows what the last finished round wrote, so it shows the new
+  # settings only once the round started here has finished.
+  ok "已保存。新设置从这一轮开始生效。./monitor.sh status 显示的是最近一轮做完时的状态：等一分钟、这一轮做完之后再用它查看。"
 }
 
 uninstall_monitor() {
@@ -253,7 +295,7 @@ uninstall_monitor() {
     return 0
   fi
   if is_dry_run; then
-    printf '  [演练] 将停止 launchd 服务 %s，删除 %s、%s 和上传凭证\n' "$MON_LABEL" "$MON_PLIST" "$MON_PROG"
+    printf '  [演练] 将停止 launchd 服务 %s 和 %s，删除 %s、%s、%s 和上传凭证\n' "$MON_LABEL" "$MON_SSH_LABEL" "$MON_PLIST" "$MON_SSH_PLIST" "$MON_PROG"
     if [ "$delete_records" = 1 ]; then
       printf '  [演练] 将删除本机的全部监测记录：%s\n' "$MON_DIR"
     else
@@ -272,7 +314,10 @@ uninstall_monitor() {
   if mon_loaded; then
     sudo launchctl bootout "system/$MON_LABEL" || die "launchd 没有停止 ${MON_LABEL}，没有删除任何文件。"
   fi
-  sudo rm -f "$MON_PLIST" "$MON_PROG" "$MON_SCHEMA" "$MON_CRED" "$MON_STATUS"
+  if mon_ssh_loaded; then
+    sudo launchctl bootout "system/$MON_SSH_LABEL" || die "launchd 没有停止 ${MON_SSH_LABEL}，没有删除任何文件。"
+  fi
+  sudo rm -f "$MON_PLIST" "$MON_SSH_PLIST" "$MON_PROG" "$MON_SCHEMA" "$MON_CRED" "$MON_STATUS"
   ok "监测程序已停止并删除，上传凭证已删除。"
   if [ "$delete_records" = 1 ]; then
     sudo rm -rf "$MON_DIR"
